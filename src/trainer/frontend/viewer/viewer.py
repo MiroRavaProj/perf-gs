@@ -235,6 +235,13 @@ MAX_VIEWER_SORT_PAIRS = 150_000_000
 PAIR_BYTES = 88
 
 
+class ViewerMemoryError(RuntimeError):
+    """A viewer re-allocation would not fit in the free VRAM.
+
+    Vulkan allocation failures abort the process inside the GPU library (they cannot be
+    caught), so every growth is checked against the measured budget first."""
+
+
 #: Below this the whole model always draws; above it the camera moves on a coarse version.
 LOD_MIN_SPLATS = 2_000_000
 
@@ -333,6 +340,7 @@ class Viewer:
 
         self._has_data = False
         self._pair_warned = False
+        self._snapshot_warned = False
         # Before/after comparison: a second model in its own render pipeline.
         self._compare: TrainingPipeline | None = None
         self._compare_data: dict | None = None
@@ -390,10 +398,16 @@ class Viewer:
         """
         with self.runtime.queue_scope():
             self.runtime.wait_for_idle()   # in-flight frames/copies still use the old buffers
-        self.max_splats = max(count, min(2 * self.max_splats, limit))
+        splats = max(count, min(2 * self.max_splats, limit))
         pairs = self._explicit_sort_pairs
         if pairs is not None:       # keep a buffer grown for zoomed-out views
-            pairs = max(pairs, default_sort_pairs(self.max_splats, viewer_only=True))
+            pairs = max(pairs, default_sort_pairs(splats, viewer_only=True))
+        if not self._fits(splats, self.width, self.height, pairs, releasing=True):
+            splats = count          # no doubling headroom: exactly what is needed
+            if not self._fits(splats, self.width, self.height, pairs, releasing=True):
+                raise ViewerMemoryError(
+                    f"not enough free VRAM to display {count:,} splats")
+        self.max_splats = splats
         self._pipeline.resize(self.max_splats, pairs)
         print(f"[Viewer] capacity grown to {self.max_splats:,} splats")
 
@@ -401,20 +415,50 @@ class Viewer:
         """Re-allocate the render target for a larger maximum frame, keeping the splats."""
         width = max(self.width, _round_up(width, RENDER_ALLOC_STEP))
         height = max(self.height, _round_up(height, RENDER_ALLOC_STEP))
+        if not self._fits(self.max_splats, width, height, self._pipeline.max_sort_pairs):
+            raise ViewerMemoryError(f"not enough free VRAM for a {width}x{height} frame")
         self._reallocate_keeping_splats(width, height, self._pipeline.max_sort_pairs)
         print(f"[Viewer] render target grown to {width}x{height}")
 
-    def _pair_limit(self) -> int:
-        """Most sort pairs the free VRAM allows (each costs ~88 B with its raster checkpoints)."""
+    def _free_vram(self) -> int | None:
+        """Bytes still allocatable on the GPU (a driver reserve held back), None if unknown."""
         try:
             from trainer.backend.memory.budget import available_bytes
-            free = available_bytes(0.0, self.device.info.adapter_name)
-        except Exception:
-            free = None
+            return available_bytes(0.0, self.device.info.adapter_name)
+        except Exception:       # noqa: BLE001 - no measurement: behave as before
+            return None
+
+    def _pipeline_bytes(self, splats: int, width: int, height: int,
+                        pairs: int | None) -> int:
+        from trainer.backend.memory import buffers
+        p = self._pipeline
+        pairs = pairs or default_sort_pairs(splats, viewer_only=True)
+        return buffers.estimate_allocation_bytes(
+            p.shared_data_module, viewer_only=True, max_splats=int(splats), width=int(width),
+            height=int(height), max_sort_pairs=int(pairs), sh_rest_floats=p._sh_rest_floats)
+
+    def _fits(self, splats: int, width: int, height: int, pairs: int | None, *,
+              releasing: bool = False, free: int | None = None) -> bool:
+        """Whether a viewer pipeline of this size can be allocated now. ``releasing``: the
+        current one is freed first (:meth:`_grow`); otherwise both coexist during the copy."""
+        free = self._free_vram() if free is None else free
+        if free is None:
+            return True
+        if releasing:
+            p = self._pipeline
+            free += self._pipeline_bytes(p.max_splats, p.width, p.height, p.max_sort_pairs)
+        return self._pipeline_bytes(splats, width, height, pairs) <= free
+
+    def _pair_limit(self) -> int:
+        """Most sort pairs a re-allocation can hold: the old pipeline stays alive while the new
+        one is filled, so the whole new pipeline must fit in the free VRAM."""
         current = self._pipeline.max_sort_pairs
+        free = self._free_vram()
         if free is None:
             return max(current, MAX_VIEWER_SORT_PAIRS // 2)
-        return int(min(MAX_VIEWER_SORT_PAIRS, current + max(0, free) // PAIR_BYTES))
+        from trainer.backend.memory.budget import fit_capacity
+        return fit_capacity(MAX_VIEWER_SORT_PAIRS, free, lambda pairs: self._pipeline_bytes(
+            self.max_splats, self.width, self.height, max(1, pairs)))
 
     def _check_sort_overflow(self) -> bool:
         """Grow the sort-pair buffer when the last frame dropped pairs; True if it grew.
@@ -486,7 +530,14 @@ class Viewer:
         # a larger window): hold its lock so the copy never targets a half-swapped pipeline.
         with self._render_lock:
             if count > self.max_splats:     # no frame may draw the new, still-empty buffers
-                self._grow(count, limit=train_pipeline.max_splats)
+                try:
+                    self._grow(count, limit=train_pipeline.max_splats)
+                except ViewerMemoryError as error:
+                    # Training owns most of the VRAM: keep showing the last snapshot that fit.
+                    if not self._snapshot_warned:
+                        self._snapshot_warned = True
+                        self.state.notify(f"Live preview paused: {error}", ERROR)
+                    return
             self._copy_snapshot(train_pipeline, count)
 
     def _copy_snapshot(self, train_pipeline: TrainingPipeline, count: int) -> None:
@@ -1334,7 +1385,13 @@ class Viewer:
                 if self._has_data and self._scene_due(now):
                     (rw, rh), scale = self._render_size(viewport, moving)
                     if rw > self.width or rh > self.height:
-                        self._grow_frame(rw, rh)
+                        try:
+                            self._grow_frame(rw, rh)
+                        except ViewerMemoryError:
+                            # Render below the window size (upscaled) rather than abort.
+                            fit = min(self.width / rw, self.height / rh)
+                            rw = max(1, min(self.width, int(rw * fit)))
+                            rh = max(1, min(self.height, int(rh * fit)))
                     self._pipeline.rasterizer.set_frame_size(rw, rh)
                     camera = self._rig.camera(rw, rh, viewport.w / max(1.0, viewport.h))
                     pool = gpu_clock["pool"]

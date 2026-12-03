@@ -901,6 +901,18 @@ class SceneToolsUI:
                                "resolution fits in memory and the minutes go where you look."
                                if total else "Turn on and place the clip box (Tools > Clip box).")
             imgui.pop_style_color()
+        row("Tiles")
+        tiling = {"auto": "Automatic (fit RAM / VRAM)", "off": "Off (one pass)"}
+        if imgui.begin_combo("##refchunks", tiling.get(opts.chunks, tiling["auto"])):
+            for r, text in tiling.items():
+                if imgui.selectable(text, r == opts.chunks)[0]:
+                    opts.chunks = r
+            imgui.end_combo()
+        if imgui.is_item_hovered():
+            imgui.set_tooltip("When the sharper photos or the grown model would not fit in "
+                              "memory, refine the area tile by tile: each pass loads only the "
+                              "photos that see its tile and trains only its splats (plus a "
+                              "margin), then the tiles are stitched into one model.")
         row("Steps")
         changed, v = imgui.slider_int("##refsteps", int(opts.steps), 1000, 15000, "%d")
         if changed:

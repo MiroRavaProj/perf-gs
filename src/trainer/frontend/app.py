@@ -160,7 +160,16 @@ class TrainingApplication:
 
     def prepare_run(self, scene_dir, prepared=None) -> None:
         """Prepare scene, pipeline, textures, profiler and services for one run."""
+        self.prepare_scene_data(scene_dir, prepared)
+        self.prepare_gpu()
+
+    def prepare_scene_data(self, scene_dir, prepared=None) -> None:
+        """The CPU half of :meth:`prepare_run` (COLMAP, photo decoding): no GPU queue use, so
+        the hub runs it while the viewer keeps drawing."""
         self._prepare_scene(scene_dir, prepared)
+
+    def prepare_gpu(self) -> None:
+        """The GPU half of :meth:`prepare_run` (pipeline, uploads, viewer, services)."""
         self._create_pipeline_for_scene(self._sceneContext)
         self._prepare_textures()
         if self.viewer is None:
@@ -206,18 +215,21 @@ class TrainingApplication:
         seed = self.refine_seed
         colmap = dc_replace(scene.colmapScene, initial_points=seed)
         train = list(scene.train_indices)
+        test = list(scene.test_indices)
         if self.refine_cameras is not None:
             wanted = set(self.refine_cameras)
             chosen = [i for i in train if i in wanted]
             if chosen:
                 train = chosen
+            # Held-out photos of the region only (one at least: the eval code expects some).
+            test = [i for i in test if i in wanted] or test[:1]
             print(f"[refine] region: {len(train)} of {len(scene.train_indices)} training cameras "
                   "see the clip box", flush=True)
         count = int(np.asarray(seed["means"]).shape[0])
         print(f"[refine] starting from the trained model: {count:,} splats at "
               f"{scene.width}x{scene.height}", flush=True)
         return dc_replace(scene, colmapScene=colmap, initial_gaussian_count=count,
-                          train_indices=train)
+                          train_indices=train, test_indices=test)
 
     def _preset_resolution(self, scale) -> bool:
         """Quality tiers train large scenes on half-resolution photos (more detail for their splat
@@ -451,6 +463,9 @@ class TrainingApplication:
             width=scene.width,
             height=scene.height,
             use_alpha=self.args.w_alpha > 0,
+            # A refinement decodes only the photos it trains / evaluates on.
+            only=(sorted({*scene.train_indices, *scene.test_indices})
+                  if self.refine_seed is not None else None),
         )
         if self.args.write_ground_truths:
             self.targets.write_ground_truths(self.paths.cameras)
@@ -1303,9 +1318,14 @@ def host_memory_bytes() -> int | None:
 
 
 def main() -> None:
+    from trainer.frontend.reporting import crash_log
     app: TrainingApplication = TrainingApplication.from_cli()
-    with ErrorLog(app.paths.root / "errors.log") as errors:
+    session = crash_log.begin_session()
+    session.log.write_text(crash_log.header(), encoding="utf-8")
+    with ErrorLog(session.log, previous_crash=session.previous_crash) as errors:
         app.error_log = errors
+        crash_log.install_exception_hooks()
+        print(f"[diagnostics] run folder: {app.paths.root}", flush=True)
         try:
             if app.args.hub:
                 from trainer.frontend.hub import TrainingHub
@@ -1316,6 +1336,8 @@ def main() -> None:
             state = app.viewer.state if app.viewer is not None else None
             report_exception("Application failed", error, state)
             raise SystemExit(1) from None
+    # Reached only on a clean exit; a crash or kill leaves the marker for the next start.
+    crash_log.end_session()
 
 
 if __name__ == "__main__":

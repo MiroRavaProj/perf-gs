@@ -52,6 +52,16 @@ def read_origin_sidecar(ply: Path) -> tuple[float, float, float] | None:
 RECENTRE_ABOVE = 1.0e4
 
 
+def _write_origin(model: Path, origin) -> None:
+    from trainer.backend.export import origin_sidecar
+    sidecar = origin_sidecar(model)
+    if origin is not None and any(origin):
+        sidecar.write_text(json.dumps({"origin": [float(v) for v in origin],
+                                       "note": "add to every splat position to georeference"}))
+    else:
+        sidecar.unlink(missing_ok=True)
+
+
 def recentre_offset(means) -> tuple[float, float, float] | None:
     """A whole-metre offset that brings a model stored in world coordinates (e.g. LV95, ~2.7e6)
     back near the origin, or None when it is already local. float32 cannot render (or pick)
@@ -90,6 +100,11 @@ class ProjectController:
         self.model_live = False         # the model exists only in the training pipeline
         self._pending_open: Path | None = None
         self.model_shift: tuple[float, float, float] | None = None   # file -> displayed frame
+        self.created = 0.0
+        import threading
+        from trainer.frontend.autosave import Autosaver
+        self._path_lock = threading.Lock()
+        self.autosave = Autosaver(self._autosave_capture, log=self._log)
 
     # ---- plumbing ------------------------------------------------------------------------
 
@@ -113,10 +128,90 @@ class ProjectController:
             return None
         return Path(chosen) if chosen else None
 
+    def _log(self, message: str) -> None:
+        try:
+            self.state.log(message)
+        except Exception:       # noqa: BLE001 - logging must never fail a save
+            print(message, flush=True)
+
     def trained(self) -> None:
-        """A run finished: the model on screen is new and unsaved."""
-        self.model_live = True
-        self.model_file = ""
+        """A run finished: the model on screen is new; it is written in the background."""
+        self.model_live = True       # model_file keeps the previous model until this one is written
+        try:
+            self.autosave_model()
+        except Exception as error:                 # noqa: BLE001 - the manual save remains
+            report_exception("[autosave] model snapshot failed", error, self.state)
+
+    # ---- autosave ------------------------------------------------------------------------
+
+    def _ensure_path(self, snap) -> Path | None:
+        """The project file autosave writes: the open project, or a new one in
+        outputs/projects once there is something worth keeping."""
+        with self._path_lock:
+            if self.path is not None:
+                return self.path
+            source = (snap.dataset.path or snap.dataset.scene_dir or self.model_file or "")
+            if not source and not self.model_live:
+                return None
+            from trainer.frontend.autosave import auto_project_path
+            name = Path(source).stem if source else "untitled"
+            self.path = auto_project_path(name)
+            self.created = time.time()
+            from trainer.frontend.project import remember_recent
+            remember_recent(self.path)
+            self.state.notify(f"Autosaving the project to {self.path.name}", OK)
+            self._log(f"[autosave] this session is saved continuously to {self.path}")
+            return self.path
+
+    def _project(self, snap, path: Path) -> Project:
+        project = Project(
+            dataset=snap.dataset.path or "", scene_dir=snap.dataset.scene_dir or "",
+            model=self.model_file or "",
+            setup=self.state.setup.values() if self.state.setup is not None else {},
+            viewport=asdict(self.app._viewer._viewer.view_settings),
+            created=self.created)
+        if self.workspace is not None:
+            self.workspace.to_project(project)
+        return project
+
+    def _capture_on_ui(self):
+        snap = self.state.snapshot()
+        path = self._ensure_path(snap)
+        if path is None:
+            return None
+        project = self._project(snap, path)
+        return path, json.dumps(project.to_json(path.parent), indent=2)
+
+    def _autosave_capture(self):
+        """Runs on the autosave thread: the snapshot itself is taken on the UI thread, so it
+        never sees a list half-way through an edit."""
+        return self.app._viewer.call_on_main_thread(self._capture_on_ui)
+
+    def autosave_model(self) -> None:
+        """Write the live model next to the project, off the hub thread."""
+        if self.app.pipeline is None:
+            return
+        path = self._ensure_path(self.state.snapshot())
+        if path is None:
+            return
+        from trainer.frontend.hub import _pipeline_model
+        data = _pipeline_model(self.app._pipeline)     # one short GPU read-back
+        origin = self.workspace.georef.origin if self.workspace is not None else None
+        target = model_path_for(path)
+        pipeline = self.app.pipeline
+
+        def write(tmp: Path) -> None:
+            from trainer.data.ply import write_snapshot_ply
+            write_snapshot_ply(data, tmp)
+            _write_origin(target, origin)
+
+        def done(written: Path) -> None:
+            if self.app.pipeline is pipeline and self.model_live:   # still this model
+                self.model_file = str(written)
+                self.model_live = False
+        self._log(f"[autosave] writing the model ({len(data['means']):,} splats) in the "
+                  "background ...")
+        self.autosave.save_model(write, target, done)
 
     def scene_loaded(self, dataset) -> None:
         """A dataset was previewed: take its geo-offset (and guess its CRS)."""
@@ -128,6 +223,8 @@ class ProjectController:
         ws.image_dir = str(getattr(dataset, "image_dir", "") or "")
 
     def cleared(self) -> None:
+        self.autosave.wait_model()
+        self.created = 0.0
         self.path = None
         self.model_file = ""
         self.model_live = False
@@ -151,15 +248,14 @@ class ProjectController:
                 return False
             path = project_path(chosen)
         state.begin_activity(f"Saving {path.name}")
+        self.autosave.wait_model()       # an autosave may be writing the model right now
         self.app.viewer.suspend_rendering()
         try:
             model = self._save_model(path)
-            project = Project(
-                dataset=snap.dataset.path or "", scene_dir=snap.dataset.scene_dir or "",
-                model=model, setup=state.setup.values() if state.setup is not None else {},
-                viewport=asdict(self.app._viewer._viewer.view_settings))
-            if self.workspace is not None:
-                self.workspace.to_project(project)
+            if not self.created:
+                self.created = time.time()
+            project = self._project(snap, path)
+            project.model = model
             saved = save_project(project, path)
         except Exception as error:                 # noqa: BLE001
             state.end_activity()
@@ -221,15 +317,24 @@ class ProjectController:
 
     def open_project(self, path: Path) -> None:
         state = self.state
+        self.autosave.tick()             # the current project keeps its last edits
         try:
             project = load_project(path)
         except Exception as error:                 # noqa: BLE001
             state.notify(f"Not a readable project: {path.name}", ERROR)
             report_exception(f"[project] cannot open {path}", error, state)
             return
-        hub = self.hub
+        self.autosave.enabled = False    # no capture of the half-opened project
+        try:
+            self._open_project(path, project)
+        finally:
+            self.autosave.enabled = True
+
+    def _open_project(self, path: Path, project: Project) -> None:
+        state, hub = self.state, self.hub
         hub._hub_clear_session(notify=False)
         self.cleared()
+        self.created = project.created
         started = time.time()
         scene_dir = Path(project.scene_dir) if project.scene_dir else None
         dataset = Path(project.dataset) if project.dataset else None
@@ -264,6 +369,14 @@ class ProjectController:
 
     def open_model(self, path: Path) -> None:
         """A bare .ply: show it (no dataset, so no training) and measure / export it."""
+        self.autosave.tick()
+        self.autosave.enabled = False
+        try:
+            self._open_model(path)
+        finally:
+            self.autosave.enabled = True
+
+    def _open_model(self, path: Path) -> None:
         self.hub._hub_clear_session(notify=False)
         self.cleared()
         if self._show_model_file(path):

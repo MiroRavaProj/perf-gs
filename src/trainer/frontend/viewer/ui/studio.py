@@ -703,6 +703,12 @@ class StudioUI:
                     self.toggle_shortcuts()
                 if imgui.menu_item_simple("Debug metrics", None, self._show_metrics):
                     self._show_metrics = not self._show_metrics
+                if imgui.menu_item_simple(_label(ICON.FOLDER_OPEN, "Open error logs")):
+                    from trainer.frontend.reporting import crash_log
+                    try:
+                        crash_log.open_folder()
+                    except OSError as error:
+                        print(f"[diagnostics] could not open the logs folder: {error}")
                 imgui.separator()
                 if imgui.menu_item_simple(_label(ICON.CIRCLE_INFO, "About PERF-GS")):
                     self._show_about = True

@@ -117,7 +117,13 @@ def test_a_refinement_run_starts_from_the_trained_model(gpu_device, tmp_path, mo
         app.prepare_training_context()
         try:
             assert app.scene_context.train_indices == [1]
+            # Only the photos the pass uses are decoded (the rest would fill the RAM).
+            decoded = {*app.scene_context.train_indices, *app.scene_context.test_indices}
+            assert [i for i, t in enumerate(app.targets.srgb) if t is not None] == sorted(decoded)
             assert app.pipeline.primitives.count() == count
+            from trainer.frontend.hub import _pipeline_model
+            model = _pipeline_model(app.pipeline)
+            assert len(model["means"]) == count
             assert np.allclose(app.pipeline.primitives.read()["mean"], seed["means"], atol=1e-6)
             result = app.build_training_loop().launch_training_loop()
             app.pipeline.runtime.wait_for_idle()

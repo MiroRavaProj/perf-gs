@@ -41,6 +41,7 @@ class RefineOptions:
     growth: float = 1.6             # splat budget: current count x growth
     densify: bool = True
     lr_scale: float = 0.15          # position LR start, relative to a fresh run's
+    chunks: str = "auto"            # "auto": tile the scene when it would not fit; "off"
 
     def label(self) -> str:
         where = "clip box" if self.region == "box" else "whole scene"
@@ -162,3 +163,166 @@ def overridden(args, overrides: dict) -> Iterator[dict]:
                     delattr(args, k)
             else:
                 setattr(args, k, v)
+
+
+# ---- chunked refinement ------------------------------------------------------------------------
+#
+# A whole-scene refinement at 2x or full resolution needs every photo decoded at that size
+# (tens of GB of RAM) and the whole model plus its optimiser state on the GPU. Chunking trains
+# the scene one plan tile at a time: each pass decodes only the photos that see its tile and
+# trains only the splats of the tile plus a margin. The tile's own splats are kept from each
+# pass; the margin gives the tile's edges their context and is discarded (the neighbouring
+# pass owns it), so the seams do not show.
+
+CHUNK_MODES = ("auto", "off")
+OPTIONAL_KEYS = ("opacity_logits", "filter_3d")
+CHUNK_MARGIN = 0.3          # each side, as a fraction of the tile's size
+MAX_GRID = 8                # at most 8 x 8 tiles
+
+
+@dataclass(frozen=True)
+class Region:
+    """An upright box (rows of ``axes``: two horizontal axes, then the vertical) cut into an
+    ``na`` x ``nb`` grid of plan tiles."""
+    center: np.ndarray
+    axes: np.ndarray
+    half: np.ndarray
+    na: int = 1
+    nb: int = 1
+
+    def local(self, points) -> np.ndarray:
+        return (np.asarray(points, dtype=np.float64) - self.center) @ self.axes.T
+
+    def tile_of(self, points) -> np.ndarray:
+        """Each point's tile index (row-major, ``a`` then ``b``), -1 outside the region.
+        Every point of the region belongs to exactly one tile."""
+        loc = self.local(points)
+        inside = np.all(np.abs(loc) <= self.half, axis=1)
+        ia = np.clip(((loc[:, 0] + self.half[0]) / (2 * self.half[0]) * self.na).astype(np.int64),
+                     0, self.na - 1)
+        ib = np.clip(((loc[:, 1] + self.half[1]) / (2 * self.half[1]) * self.nb).astype(np.int64),
+                     0, self.nb - 1)
+        return np.where(inside, ia * self.nb + ib, -1)
+
+    def tile_box(self, k: int, margin: float = 0.0):
+        """(center, axes, half) of tile ``k``, grown by ``margin`` x its size on each side
+        (horizontally and vertically)."""
+        ia, ib = divmod(int(k), self.nb)
+        ta, tb = self.half[0] / self.na, self.half[1] / self.nb
+        ca = -self.half[0] + (2 * ia + 1) * ta
+        cb = -self.half[1] + (2 * ib + 1) * tb
+        center = self.center + ca * self.axes[0] + cb * self.axes[1]
+        half = np.array([ta * (1 + 2 * margin), tb * (1 + 2 * margin),
+                         self.half[2] * (1 + margin)])
+        return center, self.axes, half
+
+    def in_tile(self, points, k: int, margin: float = 0.0) -> np.ndarray:
+        center, axes, half = self.tile_box(k, margin)
+        loc = (np.asarray(points, dtype=np.float64) - center) @ axes.T
+        return np.all(np.abs(loc) <= half, axis=1)
+
+    def grid(self, na: int, nb: int) -> Region:
+        return Region(self.center, self.axes, self.half, max(1, na), max(1, nb))
+
+
+@dataclass(frozen=True)
+class Chunk:
+    index: int                      # tile index in the region's grid
+    cameras: tuple[int, ...]        # cameras that see the tile
+    splats: int                     # splats in the tile plus its margin (the pass's seed)
+
+
+def scene_region(means, up_axes: np.ndarray, lo: float = 1.0, hi: float = 99.0) -> Region:
+    """The box holding the bulk of the model (percentiles drop stray far splats; those, like
+    everything outside the region, are kept unchanged)."""
+    axes = np.asarray(up_axes, dtype=np.float64)
+    loc = np.asarray(means, dtype=np.float64) @ axes.T
+    a, b = np.percentile(loc, lo, axis=0), np.percentile(loc, hi, axis=0)
+    half = np.maximum((b - a) * 0.5, 1e-3)
+    return Region(((a + b) * 0.5) @ axes, axes, half)
+
+
+def plan_chunks(region: Region, means, cameras: Sequence, indices: Sequence[int], *,
+                photo_cap: int, splat_cap: int | None, margin: float = CHUNK_MARGIN,
+                max_grid: int = MAX_GRID) -> tuple[Region, list[Chunk]]:
+    """The coarsest grid of ``region`` whose every tile fits: at most ``photo_cap`` photos
+    see it and at most ``splat_cap`` splats lie in it with its margin. Empty tiles are skipped.
+    When even ``max_grid`` tiles a side do not fit, that finest grid is returned (a tile seen
+    by every photo cannot be helped by chunking)."""
+    means = np.asarray(means, dtype=np.float64)
+    tiles = region.tile_of(means)
+    in_region = means[tiles >= 0]
+    best = None
+    for g in range(1, max_grid + 1):
+        long_a = region.half[0] >= region.half[1]
+        ratio = max(region.half[0], region.half[1]) / max(1e-9, min(region.half[0], region.half[1]))
+        other = max(1, min(g, int(round(g / ratio))))
+        grid = region.grid(g, other) if long_a else region.grid(other, g)
+        tiles = grid.tile_of(in_region)
+        chunks, fits = [], True
+        for k in range(grid.na * grid.nb):
+            if not np.any(tiles == k):
+                continue
+            center, axes, half = grid.tile_box(k)
+            seen = cameras_seeing_box(cameras, indices, box_samples(center, axes, half, n=4))
+            if not seen:
+                continue
+            count = int(grid.in_tile(means, k, margin).sum())
+            chunks.append(Chunk(k, tuple(seen), count))
+            fits &= len(seen) <= photo_cap and (splat_cap is None or count <= splat_cap)
+        best = (grid, chunks)
+        if fits:
+            break
+    return best
+
+
+def photo_cap(width: int, height: int, factor: float, ram_bytes: int | None) -> int:
+    """How many photos of ``width`` x ``height`` scaled by ``factor`` fit in the RAM share."""
+    per = max(1.0, width * height * factor * factor * BYTES_PER_PIXEL)
+    if ram_bytes is None:
+        return 1 << 30
+    return max(1, int(RAM_FRACTION * ram_bytes // per))
+
+
+def chunk_steps(steps: int, photos: int, total_photos: int) -> int:
+    """A tile's steps: as many visits per photo as an unchunked pass would give."""
+    share = photos / max(1, total_photos)
+    return int(min(steps, max(1000, round(steps * share / 100.0) * 100)))
+
+
+def subset(data: dict, mask) -> dict:
+    """The splats of a load_ply-style dict under ``mask`` (scalars kept)."""
+    mask = np.asarray(mask, dtype=bool)
+    n = len(mask)
+    return {k: (v[mask] if isinstance(v, np.ndarray) and v.ndim >= 1 and len(v) == n else v)
+            for k, v in data.items()}
+
+
+def merge_models(original: dict, parts: Sequence[tuple[np.ndarray, dict]]) -> dict:
+    """``original`` with the splats under each mask replaced by the matching part.
+
+    ``parts``: (``original``'s splats the part replaces as a bool mask, the part's splats).
+    Per-splat arrays are concatenated; scalars come from ``original``."""
+    n = len(np.asarray(original["means"]))
+    replaced = np.zeros(n, dtype=bool)
+    for mask, _ in parts:
+        replaced |= np.asarray(mask, dtype=bool)
+    keep = ~replaced
+    out = dict(original)
+    for key, value in original.items():
+        if not (isinstance(value, np.ndarray) and value.ndim >= 1 and len(value) == n):
+            continue
+        pieces = [value[keep]]
+        for _, part in parts:
+            other = part.get(key)
+            if other is None:
+                if key in OPTIONAL_KEYS:       # derived data: dropped rather than invented
+                    pieces = None
+                    break
+                raise ValueError(f"a refined chunk has no {key!r}")
+            pieces.append(np.asarray(other, dtype=value.dtype))
+        if pieces is None:
+            out.pop(key, None)
+            continue
+        out[key] = np.concatenate(pieces, axis=0)
+    return out

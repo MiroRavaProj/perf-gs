@@ -138,6 +138,8 @@ def _snapshot(*, live: int, viewer_capacity: int = CAPACITY, sh: bool = False,
         _pipeline=pipeline,
         _render_lock=contextlib.nullcontext(),
         _explicit_sort_pairs=None,
+        width=64, height=64,
+        _fits=lambda *_args, **_kwargs: True,     # VRAM budget: see the tests at the end
         _grow=lambda count, limit: Viewer._grow(viewer, count, limit),
         _copy_snapshot=lambda train, count: Viewer._copy_snapshot(viewer, train, count),
         live_splat_count=lambda pipeline: Viewer.live_splat_count(viewer, pipeline),
@@ -259,3 +261,38 @@ def test_every_snapshot_copy_holds_the_render_lock() -> None:
         _copy_snapshot=lambda _train, _count: held.append(_Lock.depth > 0))
     Viewer.update_gaussians(viewer, SimpleNamespace(max_splats=CAPACITY))
     assert held == [True]
+
+
+def test_a_snapshot_that_does_not_fit_in_vram_pauses_the_preview_instead_of_aborting() -> None:
+    """Vulkan aborts the process on a failed allocation (after a refinement the viewer tried
+    to grow with 21 of 24 GB in use): the growth is refused up front and the last snapshot
+    stays on screen."""
+    from trainer.frontend.viewer.viewer import ViewerMemoryError
+    copied: list[int] = []
+
+    def refuse(_count, limit):
+        raise ViewerMemoryError("not enough free VRAM to display 9 splats")
+    viewer = SimpleNamespace(
+        state=Session(), runtime=_Runtime(_Encoder()), max_splats=4,
+        _render_lock=contextlib.nullcontext(), _snapshot_warned=False,
+        live_splat_count=lambda _p: 9, _grow=refuse,
+        _copy_snapshot=lambda _train, count: copied.append(count))
+    Viewer.update_gaussians(viewer, SimpleNamespace(max_splats=16))
+    Viewer.update_gaussians(viewer, SimpleNamespace(max_splats=16))
+    assert copied == []
+    assert viewer._snapshot_warned
+
+
+def test_growth_is_checked_against_the_free_vram() -> None:
+    sizes = {}
+    viewer = SimpleNamespace(
+        _free_vram=lambda: 1000,
+        _pipeline=SimpleNamespace(max_splats=10, width=8, height=8, max_sort_pairs=60),
+        _pipeline_bytes=lambda splats, w, h, pairs: sizes.setdefault((splats, w, h, pairs),
+                                                                    splats * 50))
+    fits = Viewer._fits
+    assert fits(viewer, 20, 8, 8, 60)                 # 1000 B for both pipelines
+    assert not fits(viewer, 30, 8, 8, 60)
+    assert fits(viewer, 30, 8, 8, 60, releasing=True)  # the old 500 B are freed first
+    viewer._free_vram = lambda: None                  # unknown budget: behave as before
+    assert fits(viewer, 10 ** 9, 8, 8, 60)
