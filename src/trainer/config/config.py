@@ -64,6 +64,10 @@ class RegularizationConfig:
     """Per-primitive opacity/scale regularization weights."""
     opacity_weight: float = 0.0
     scale_weight: float = 0.0
+    # Elongation: w * mean_i max(0, log(s_max / s_min) - log(max_anisotropy)). Needle-shaped
+    # splats are how big models fake texture they cannot resolve; they streak in novel views.
+    anisotropy_weight: float = 0.0
+    max_anisotropy: float = 10.0
 
 
 @dataclass(frozen=True)

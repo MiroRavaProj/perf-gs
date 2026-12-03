@@ -57,6 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--scene", help="scene folder to train or open in the hub")
     _shared(parser, PRESET)
     _shared(parser, "iters")
+    _shared(parser, "auto_scale")
     _shared(parser, "lr_recipe")
     parser.add_argument("--position-lr-max-steps", type=int, default=0,
                     help="horizon for exponential position LR decay. 0 follows the preset schedule "
@@ -129,6 +130,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--opacity-reg", type=float,
                         default=RegularizationConfig.opacity_weight)
     parser.add_argument("--scale-reg", type=float, default=RegularizationConfig.scale_weight)
+    _shared(parser, "anisotropy_reg")
+    _shared(parser, "export_cleanup")
+    _shared(parser, "max_anisotropy")
     parser.add_argument("--w-alpha", type=float, default=LossConfig.alpha_weight,
                     help="alpha loss weight; set > 0 for RGBA targets (e.g. 1.0)")
     _shared(parser, "lambda_ssim")
@@ -297,6 +301,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="strength of cos-fourth lens falloff: 0 = flat, 1 = natural; overrides --natural-vignetting")
     parser.add_argument("--natural-vignetting", action="store_true", help="render the lens cos-fourth response in sRGB")
     parser.add_argument("--init-opacity", type=float, default=0.1, help="initial opacity for all splats")
+    parser.add_argument("--scene-extent", type=float, default=0.0,
+                    help="override the scene extent (world units) that scales the position LR, the "
+                         "split/clone boundary and big-splat pruning. 0 = estimate it.")
     parser.add_argument("--grow-scale3d", type=float, default=0.001,
                     help="Scale factor for 3D growth of Gaussians (for split/clone routing).")
     parser.add_argument("--opacity-reset-value", type=float,

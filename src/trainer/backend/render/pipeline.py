@@ -300,6 +300,15 @@ class TrainingPipeline:
             **self._allocation_sizes())
         self._build_components()
 
+    def resize_frame(self, width: int, height: int) -> None:
+        """Re-allocate a render-only pipeline for a larger maximum frame; contents are lost.
+
+        Callers that must keep the splats hold a reference to the old ``buffers`` and copy them over.
+        """
+        assert self.viewer_only, "resizing a training pipeline would drop its state"
+        self.width, self.height = int(width), int(height)
+        self.resize(self.max_splats, self.max_sort_pairs)
+
     def on_hot_reload(self) -> None:
         """Refresh the reflection module after ``device.reload_all_programs()``."""
         self.shared_data_module = _module_for_reflection(self.device, self.slang_session)

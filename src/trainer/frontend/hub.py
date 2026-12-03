@@ -97,6 +97,8 @@ class TrainingHub:
         self._scene_cache: tuple[tuple, ColmapDataset] | None = None
         # NVIDIA's STBN masks carry their own license, so they download only after the user accepts it.
         self._stbn_accepted = False
+        from trainer.frontend.project_hub import ProjectController
+        self.projects = ProjectController(self)
 
     def _colmap_key(self, scene_dir, dataset):
         args = self.app.args
@@ -198,6 +200,9 @@ class TrainingHub:
                     else:
                         self._pending_drop = None
                         command = None
+                elif command == "open_confirmed":
+                    self.projects.open_pending()
+                    command = None
                 elif command in ("download_stbn_then_train", "download_stbn_then_restart"):
                     self._stbn_accepted = True
                     command = command.removeprefix("download_stbn_then_")
@@ -207,7 +212,17 @@ class TrainingHub:
                 state.notify("Cancelled", OK)
                 command = None
 
-            if command == "install_tools":
+            if command == "save_project":
+                self.projects.save()
+            elif command == "save_project_as":
+                self.projects.save(as_new=True)
+            elif command == "open_project":
+                self.projects.ask_open()
+            elif command and command.startswith("open_recent:"):
+                self.projects.ask_open(Path(command.split(":", 1)[1]))
+            elif command == "export_measurements":
+                self.projects.export_measurements()
+            elif command == "install_tools":
                 self._hub_setup_tools(tools)
             elif command == "reconstruct":
                 self._hub_reconstruct(tools)
@@ -248,6 +263,9 @@ class TrainingHub:
     def _hub_dropped(self, path: str) -> None:
         """Load a dropped folder, asking first if it would replace an existing result."""
         state = self.app._viewer.state
+        if Path(path).suffix.lower() in (".perfgs", ".ply") and Path(path).is_file():
+            self.projects.ask_open(Path(path))
+            return
         if state.snapshot().has_result:
             self._pending_drop = path
             if not state.snapshot().unexported:
@@ -346,6 +364,7 @@ class TrainingHub:
             return
         if summary is None:
             return
+        self.projects.trained()
         # The pipeline stays alive: Export writes it and the viewer keeps showing it.
         stopped = self.app.viewer.stop_requested()
         auto_export = self.app.paths.root / "output.ply"
@@ -389,10 +408,11 @@ class TrainingHub:
     def _hub_export_ply(self) -> bool:
         """Choose a destination before downloading the trained model from the GPU."""
         from slangpy import platform
-        from trainer.backend.export import save_ply
+        from trainer.backend.export import origin_sidecar, save_ply
 
         state = self.app._viewer.state
-        if self.app.pipeline is None:
+        from_file = self.app.pipeline is None and bool(self.projects.model_file)
+        if self.app.pipeline is None and not from_file:
             state.result_failed("Nothing to export yet - train a scene first.")
             state.notify("Nothing to export", WARN)
             return False
@@ -419,8 +439,27 @@ class TrainingHub:
         try:
             with TemporaryDirectory(dir=path.parent) as staging:
                 pending = Path(staging) / path.name
-                save_ply(self.app._pipeline, pending)
+                setup = getattr(state, "setup", None)
+                cleanup = (bool(setup.get("export_cleanup")) if setup is not None
+                           else bool(getattr(self.app.args, "export_cleanup", False)))
+                ws = getattr(self.app._viewer, "workspace", None)
+                crop = None
+                if ws is not None and ws.clip.enabled and ws.clip.export_crop:
+                    up = ws.vertical()
+                    crop = lambda means: ws.clip.mask(means, up)     # noqa: E731
+                if from_file:
+                    removed = self.projects.export_saved_model(pending, cleanup=cleanup)
+                else:
+                    removed = save_ply(self.app._pipeline, pending,
+                                       origin=getattr(getattr(getattr(self.app, "_sceneContext", None), "colmapScene", None), "origin", None),
+                                       remove_floaters=cleanup, keep_mask=crop)
+                if removed:
+                    state.log(f"left {removed:,} splats out of the export (floaters / clip box)")
                 pending.replace(path)
+                if origin_sidecar(pending).exists():
+                    origin_sidecar(pending).replace(origin_sidecar(path))
+                else:
+                    origin_sidecar(path).unlink(missing_ok=True)
         except Exception as error:                     # noqa: BLE001
             state.result_failed(f"Could not write {path}: {error}")
             state.notify("Export failed", ERROR)
@@ -460,6 +499,7 @@ class TrainingHub:
         finally:
             self.app.viewer.resume_rendering()
         self.app.viewer.clear_view()
+        self.projects.cleared()
         state.clear_session()
         if notify:
             state.notify("Session cleared", OK)
@@ -542,6 +582,7 @@ class TrainingHub:
             )
             shown = self.app.viewer.preview_points(dataset.initial_points)
             self._scene_cache = self._colmap_key(scene_dir, dataset), dataset
+            self.projects.scene_loaded(dataset)
         except Exception as error:                    # noqa: BLE001
             state.dataset_failed(str(error))
             state.notify("Could not load dataset", ERROR)
@@ -563,6 +604,13 @@ class TrainingHub:
             width=int(getattr(first, "width", 0) or 0),
             height=int(getattr(first, "height", 0) or 0),
             points=int(shown), scene_dir=info.scene_dir or scene_dir))
+        setup = getattr(state, "setup", None)
+        if setup is not None:
+            from trainer.frontend.settings import SceneScale
+            setup.set_scene(SceneScale(images=len(dataset.images), points=int(shown)))
+            summary = setup.scale_summary()
+            if summary:
+                state.log(f"[preset] {summary}")
         state.result_initialized(int(shown))
         state.notify(f"{info.kind_label} loaded - {len(dataset.images)} images", OK)
         state.log(f"previewing {shown:,} SfM points from {len(dataset.images)} "

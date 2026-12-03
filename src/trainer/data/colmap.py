@@ -27,6 +27,10 @@ class ColmapDataset:
     initial_points: dict[str, np.ndarray]
     scene_extent: float = 1.0              # bounding sphere radius
     downsample: int = 1
+    # World position of the training frame's origin. Geo-referenced exports (e.g. LV95 / UTM
+    # metres, ~1e6) are shifted by their camera centroid so float32 keeps millimetre precision;
+    # add this back to put trained splats into the source coordinate system.
+    origin: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
 
 def _quat_wxyz_to_rotmat(q: np.ndarray) -> np.ndarray:
@@ -87,7 +91,7 @@ def _parse_images(path: Path) -> list[dict]:
 
 
 def _parse_points3d(path: Path) -> tuple[np.ndarray, np.ndarray]:
-    """Return (positions (N,3) float32, colors (N,3) float32 in [0,1])."""
+    """Return (positions (N,3) float64, colors (N,3) float32 in [0,1])."""
     pts: list[list[float]] = []
     colors: list[list[float]] = []
     with path.open("r") as f:
@@ -98,7 +102,7 @@ def _parse_points3d(path: Path) -> tuple[np.ndarray, np.ndarray]:
             parts = line.split()
             pts.append([float(parts[1]), float(parts[2]), float(parts[3])])
             colors.append([int(parts[4]) / 255.0, int(parts[5]) / 255.0, int(parts[6]) / 255.0])
-    positions = np.array(pts, dtype=np.float32) if pts else np.zeros((0, 3), dtype=np.float32)
+    positions = np.array(pts, dtype=np.float64) if pts else np.zeros((0, 3), dtype=np.float64)
     rgb = np.array(colors, dtype=np.float32) if colors else np.zeros((0, 3), dtype=np.float32)
     return positions, rgb
 
@@ -106,7 +110,7 @@ def _parse_points3d(path: Path) -> tuple[np.ndarray, np.ndarray]:
 def _view_matrix(qw: float, qx: float, qy: float, qz: float,
                  tx: float, ty: float, tz: float) -> np.ndarray:
     R = _quat_wxyz_to_rotmat(np.array([qw, qx, qy, qz]))
-    M = np.eye(4, dtype=np.float32)
+    M = np.eye(4, dtype=np.float64)
     M[:3, :3] = R
     M[:3, 3] = [tx, ty, tz]
     return M
@@ -219,7 +223,7 @@ def _parse_points3d_bin(path: Path) -> tuple[np.ndarray, np.ndarray]:
             f.seek(track_length * 8, 1)
             pts.append([x, y, z])
             colors.append([r / 255.0, g / 255.0, b / 255.0])
-    positions = np.array(pts, dtype=np.float32) if pts else np.zeros((0, 3), dtype=np.float32)
+    positions = np.array(pts, dtype=np.float64) if pts else np.zeros((0, 3), dtype=np.float64)
     rgb = np.array(colors, dtype=np.float32) if colors else np.zeros((0, 3), dtype=np.float32)
     return positions, rgb
 
@@ -300,6 +304,18 @@ def load_colmap(
         if height is None:
             height = disk_h if disk_h is not None else native_h // downsample
 
+    # Camera bounding-sphere radius * 1.1 (the 3DGS convention); scales densify thresholds.
+    cam_positions = np.array([
+        -_quat_wxyz_to_rotmat(np.array([r["qw"], r["qx"], r["qy"], r["qz"]])).T
+        @ np.array([r["tx"], r["ty"], r["tz"]], dtype=np.float64) for r in imgs
+    ], dtype=np.float64).reshape(-1, 3)
+    cam_centroid = cam_positions.mean(axis=0) if len(cam_positions) else np.zeros(3)
+    scene_extent = float(np.linalg.norm(cam_positions - cam_centroid, axis=1).max()) * 1.1         if len(cam_positions) else 1.0
+    origin = recentre_origin(cam_centroid, scene_extent)
+    if origin.any():
+        print(f"[colmap] geo-referenced coordinates (camera centroid {cam_centroid.round(1).tolist()}): "
+              f"training in a frame shifted by that centroid for float32 precision.", flush=True)
+
     image_entries: list[ColmapImageEntry] = []
     for rec in imgs:
         cam = cams[rec["camera_id"]]
@@ -310,6 +326,8 @@ def load_colmap(
             rec["qw"], rec["qx"], rec["qy"], rec["qz"],
             rec["tx"], rec["ty"], rec["tz"],
         )
+        # R(p - o) + t' = Rp + t  =>  t' = t + R o (float64, before the float32 cast).
+        view[:3, 3] += view[:3, :3] @ origin
         proj = _projection_matrix(
             fx=cam["fx"] * sx, fy=cam["fy"] * sy,
             cx=cam["cx"] * sx, cy=cam["cy"] * sy,
@@ -324,6 +342,7 @@ def load_colmap(
             image_id=rec["image_id"], image_name=rec["name"], camera=camera,
         ))
 
+    pts3d = (pts3d - origin).astype(np.float32)
     n = pts3d.shape[0]
 
     # gsplat-style k-NN scale init: SfM point density varies too much for a uniform scale.
@@ -349,23 +368,23 @@ def load_colmap(
         "color_logits": _srgb_colors_to_sh0(pts_colors),
     }
 
-    # Camera bounding-sphere radius * 1.1 (the 3DGS convention); scales densify thresholds.
-    cam_positions = []
-    for rec in imgs:
-        R = _quat_wxyz_to_rotmat(np.array([rec["qw"], rec["qx"], rec["qy"], rec["qz"]]))
-        t = np.array([rec["tx"], rec["ty"], rec["tz"]])
-        cam_positions.append(-R.T @ t)
-    cam_positions = np.array(cam_positions, dtype=np.float64)
-    cam_centroid = cam_positions.mean(axis=0)
-    scene_extent = float(np.linalg.norm(cam_positions - cam_centroid, axis=1).max()) * 1.1
-
     return ColmapDataset(
         images=image_entries,
         image_dir=img_dir,
         initial_points=initial_points,
         scene_extent=scene_extent,
         downsample=downsample,
+        origin=tuple(float(v) for v in origin),
     )
+
+
+def recentre_origin(centroid: np.ndarray, extent: float) -> np.ndarray:
+    """The shift that keeps float32 precise: the camera centroid when the scene sits far from
+    the origin for its size (float32 spacing at |centroid| above ~1e-5 of the extent), else 0
+    so ordinary, already-centred datasets load bit-identically."""
+    centroid = np.asarray(centroid, dtype=np.float64)
+    far = float(np.abs(centroid).max()) * 2.0 ** -23 > 1e-5 * max(extent, 1e-9)
+    return centroid.copy() if far else np.zeros(3, dtype=np.float64)
 
 
 def load_colmap_image(entry: ColmapImageEntry, image_dir: Path, width: int, height: int,

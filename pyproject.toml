@@ -34,6 +34,9 @@ dependencies = [
     "pillow",
     "plyfile",
     "scipy",
+    # Viewer "studio" UI (Dear ImGui + ImPlot), rendered through slangpy's imgui bridge.
+    # Without it the viewer falls back to the classic slangpy.ui panel.
+    "imgui-bundle>=1.93",
 ]
 
 [project.optional-dependencies]

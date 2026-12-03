@@ -39,7 +39,14 @@ void binCount(
     uniform uint mip_enabled,
     uniform float kernel_size,                         // 2D dilation (0.3 vanilla / 0.1 mip)
     uniform float z_near,
-    uniform uint max_splats)
+    uniform uint max_splats,
+    // Viewer clip box (oriented): a splat whose centre is outside is not drawn. Off in training.
+    uniform uint clip_enabled,
+    uniform float3 clip_center,
+    uniform float3 clip_ax,
+    uniform float3 clip_ay,
+    uniform float3 clip_az,
+    uniform float3 clip_half)
 {
     uint gid = dtid.x;
     if (gid >= max_splats) return;
@@ -91,6 +98,11 @@ void binCount(
     blend_data[gid] = bd;
 
     if (depth_vs < z_near) return;
+    if (clip_enabled != 0u) {
+        float3 d = g.mean - clip_center;
+        float3 local = float3(dot(d, clip_ax), dot(d, clip_ay), dot(d, clip_az));
+        if (any(abs(local) > clip_half)) return;
+    }
 
     // bin_emit replays this exact walk, so its pairs match the scanned offsets.
     SplatTiles tiles;

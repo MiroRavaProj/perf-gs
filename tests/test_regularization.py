@@ -82,3 +82,30 @@ def test_opacity_reg_off_is_zero(gpu_device):
     device.wait_for_idle()
     n = scene["opacities"].shape[0]
     assert np.all(p.read_gradients()["opacity"][:n] == 0.0)
+
+
+def test_anisotropy_reg_pulls_needles_round(gpu_device):
+    """Only splats stretched past max_anisotropy get a gradient: +w/n on the longest log-scale
+    (shrink it), -w/n on the shortest (grow it); round splats are untouched."""
+    device = gpu_device
+    W = 0.5
+    p = TestPipeline(
+        device=device, width=16, height=16, max_splats=16,
+        regularization_config=RegularizationConfig(anisotropy_weight=W, max_anisotropy=10.0),
+        loss_config=LossConfig(ssim_weight=0.0, alpha_weight=0.0),
+    )
+    scene = _scene()
+    scene["log_scales"] = np.log(np.array([[0.3, 0.3, 0.3],        # round
+                                           [0.5, 0.01, 0.2],       # needle: 50:1, y shortest
+                                           [0.02, 0.05, 0.3]],     # 15:1, z longest
+                                          dtype=np.float32))
+    p.set_primitive_from_numpy(**scene)
+    p.optimizer.zero_grad()
+    p.regularize()
+    device.wait_for_idle()
+    g = p.read_gradients()
+    n = 3
+    d = W / n
+    got = np.stack([g["log_scale_x"][:n], g["log_scale_y"][:n], g["log_scale_z"][:n]], axis=1)
+    expected = np.array([[0, 0, 0], [d, -d, 0], [-d, 0, d]], dtype=np.float64)
+    np.testing.assert_allclose(got, expected, atol=1e-4)

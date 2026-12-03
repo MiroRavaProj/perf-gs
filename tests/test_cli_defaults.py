@@ -28,6 +28,8 @@ EXPECTED_DEFAULTS = {
     "scene": "datasets/360_v2/bicycle",
     "preset": "balanced",
     "iters": 3000,
+    "auto_scale": True,  # presets are sized to the dataset at load time
+    "scene_extent": 0.0,  # 0 = estimate from the camera spread
     "lr_recipe": "short",
     "stereo_init": True,
     # 0 == follow --iters (app._resolve_position_lr_max_steps). It used to be a
@@ -58,6 +60,9 @@ EXPECTED_DEFAULTS = {
     "reset_every": 1200,
     "opacity_reg": 0.0,
     "scale_reg": 0.0,
+    "anisotropy_reg": 0.0,  # elongation (needle) penalty, experimental
+    "max_anisotropy": 10.0,
+    "export_cleanup": False,  # floater cleanup on .ply export
     "w_alpha": 0.0,
     "lambda_ssim": 0.3,
     "max_splats": 2_600_000,

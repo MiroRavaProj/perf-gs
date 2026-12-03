@@ -113,6 +113,17 @@ class ViewerSession:
             return 0
         return self._viewer.preview_points(initial_points)
 
+    @property
+    def workspace(self):
+        """Measurements, georeference, views and clip box (None without a viewer)."""
+        return self._viewer.workspace if self._viewer is not None else None
+
+    def show_model(self, data: dict) -> int:
+        """Display a model loaded from a .ply (a reopened project)."""
+        if self._viewer is None:
+            return 0
+        return self._viewer.show_model(data)
+
     def reconfigure_model(self, *, sh_degree: int,
                           mip_enabled: bool, mip_kernel_size: float,
                           slang_session) -> bool:
