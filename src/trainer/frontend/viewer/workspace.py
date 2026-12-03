@@ -17,8 +17,9 @@ import numpy as np
 
 from trainer.frontend.geo import LOCAL, Georef, format_world, is_projected
 from trainer.frontend.project import Project, SavedView
+from trainer.frontend.refine import RefineOptions
 from trainer.frontend.viewer.measure import MeasureSet, pick_surface
-from trainer.frontend.viewer.tools import ClipBox, FlyTo, view_matrix
+from trainer.frontend.viewer.tools import ClipBox, ClipGizmo, FlyTo, Handle, view_matrix
 
 #: Splat centres kept for picking: enough for cm-level hits, cheap enough per click.
 PICK_BUDGET = 2_000_000
@@ -56,6 +57,9 @@ class Workspace:
         self.georef = Georef()
         self.views: list[SavedView] = []
         self.clip = ClipBox()
+        self.gizmo = ClipGizmo(self.clip)
+        self.clip_edit = True            # show the box's handles in the view and on the map
+        self.refine = RefineOptions()    # the "Refine details" pass the panel queues
         self.map = MapState()
         self.fly: FlyTo | None = None
         self.tour: int = -1             # index of the saved view the tour is heading to
@@ -170,6 +174,58 @@ class Workspace:
         if done is not None:
             self._notify(f"{done.kind.capitalize()} #{done.ident} added")
         return True
+
+    # ---- clip box handles --------------------------------------------------------------------
+
+    @property
+    def clip_editing(self) -> bool:
+        return bool(self.clip.enabled and self.clip_edit)
+
+    def clip_handles(self, viewport) -> list[tuple[Handle, tuple[float, float] | None]]:
+        """The 3D view's clip-box handles in window pixels (None: behind the camera)."""
+        project = self.projector(viewport)
+        out = []
+        for handle, p in self.gizmo.positions(self.vertical()):
+            q = project(p)
+            out.append((handle, None if q is None else (q[0], q[1])))
+        return out
+
+    def clip_press(self, px: float, py: float, viewport, radius: float = 14.0) -> bool:
+        """Grab the handle under the cursor; True if one was taken (the camera stays put)."""
+        if not self.clip_editing:
+            return False
+        handle = self.gizmo.hit(self.clip_handles(viewport), px, py, radius)
+        if handle is None:
+            return False
+        self.rig.leave()
+        return self.gizmo.begin(handle, self.rig.cam.eye, self.rig.ray(px, py, viewport),
+                                self.vertical())
+
+    def clip_drag(self, px: float, py: float, viewport, *, vertical: bool = False,
+                  snap: bool = False) -> None:
+        if self.gizmo.drag(self.rig.cam.eye, self.rig.ray(px, py, viewport),
+                           vertical=vertical, snap=snap):
+            self.revision += 1
+            self._invalidate()
+
+    def clip_drag_ray(self, origin, direction, *, snap: bool = False) -> None:
+        if self.gizmo.drag(origin, direction, snap=snap):
+            self.revision += 1
+            self._invalidate()
+
+    def clip_release(self) -> None:
+        self.gizmo.end()
+
+    def clip_hover(self, px: float, py: float, viewport, radius: float = 14.0) -> None:
+        self.gizmo.hover = (self.gizmo.hit(self.clip_handles(viewport), px, py, radius)
+                            if self.clip_editing else None)
+
+    def plan_ray(self, point) -> tuple[np.ndarray, np.ndarray]:
+        """A straight-down ray through a plan point (minimap editing reuses the 3D gizmo)."""
+        up = self.vertical()
+        p = np.asarray(point, dtype=np.float64)
+        span = float(np.max(self.clip.half)) * 10.0 + 10.0
+        return p + up * (span + abs(float((p - self.clip.center) @ up))), -up
 
     # ---- views and animation ---------------------------------------------------------------
 
@@ -297,6 +353,7 @@ class Workspace:
         self.measures.reset_calibration()
         self.views.clear()
         self.clip = ClipBox()
+        self.gizmo = ClipGizmo(self.clip)
         self.georef = Georef()
         self.fly = None
         self.hover = None

@@ -236,3 +236,26 @@ def test_snapshot_carries_nondefault_extinction_hardness() -> None:
 def test_snapshot_restores_lens_response_after_a_viewer_grow():
     _, viewer, _ = _snapshot(live=15, viewer_capacity=10, vignetting=True)
     assert viewer._pipeline.rasterizer.natural_vignetting
+
+
+def test_every_snapshot_copy_holds_the_render_lock() -> None:
+    """The render thread re-allocates the viewer buffers when the sort buffer overflows
+    (``buffers`` is None mid-swap); a training snapshot copied without the lock crashed with
+    "'NoneType' object has no attribute 'primitive'"."""
+    held: list[bool] = []
+
+    class _Lock:
+        depth = 0
+
+        def __enter__(self):
+            _Lock.depth += 1
+
+        def __exit__(self, *exc):
+            _Lock.depth -= 1
+
+    viewer = SimpleNamespace(
+        state=Session(), runtime=_Runtime(_Encoder()), max_splats=CAPACITY, _render_lock=_Lock(),
+        live_splat_count=lambda _p: 10,
+        _copy_snapshot=lambda _train, _count: held.append(_Lock.depth > 0))
+    Viewer.update_gaussians(viewer, SimpleNamespace(max_splats=CAPACITY))
+    assert held == [True]

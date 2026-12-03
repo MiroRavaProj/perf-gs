@@ -448,11 +448,11 @@ class Viewer:
         count = self.live_splat_count(train_pipeline)
         # Densify keeps the count on the GPU, so this snapshot read is the panel's live source.
         self.state.publish_training(gaussians=count)
-        if count <= self.max_splats:
-            self._copy_snapshot(train_pipeline, count)
-            return
-        with self._render_lock:      # no frame may draw the new, still-empty buffers
-            self._grow(count, limit=train_pipeline.max_splats)
+        # The render thread may re-allocate the viewer buffers at any time (sort-pair growth,
+        # a larger window): hold its lock so the copy never targets a half-swapped pipeline.
+        with self._render_lock:
+            if count > self.max_splats:     # no frame may draw the new, still-empty buffers
+                self._grow(count, limit=train_pipeline.max_splats)
             self._copy_snapshot(train_pipeline, count)
 
     def _copy_snapshot(self, train_pipeline: TrainingPipeline, count: int) -> None:
@@ -1036,6 +1036,14 @@ class Viewer:
             if event.is_button_down():
                 if over_ui and not mouse["captured"]:
                     return
+                if (ui is not None and event.button == spy.MouseButton.left and not ctrl
+                        and not mouse["captured"]
+                        and self.workspace.clip_press(x, y, viewport, 14.0 * ui.scale)):
+                    # A clip-box handle: the drag edits the box, not the camera.
+                    mouse.update(captured=True, x=x, y=y, button=event.button, mode=NAV_NONE,
+                                 gizmo=True)
+                    mouse["press"] = None
+                    return
                 now = time.monotonic()
                 mouse["press"] = (x, y, now, event.button)
                 if (event.button == spy.MouseButton.left and now - mouse["last_click"] < DOUBLE_CLICK_S
@@ -1053,6 +1061,11 @@ class Viewer:
                     begin_gesture(mode, x, y)
                 return
             if event.is_button_up():
+                if mouse.get("gizmo"):
+                    if event.button == mouse["button"]:
+                        self.workspace.clip_release()
+                        mouse.update(captured=False, mode=NAV_NONE, button=None, gizmo=False)
+                    return
                 press = mouse.get("press")
                 clicked = (press is not None and press[3] == event.button
                            and abs(x - press[0]) + abs(y - press[1]) < 5
@@ -1081,8 +1094,17 @@ class Viewer:
                     self._rig.nav.add_zoom(steps)
                     pivot["until"] = time.monotonic() + PIVOT_FADE_S
                 return
-            if event.is_move() and not mouse["captured"] and not over_ui and ui is not None:
-                self.workspace.request_hover(x, y, viewport)
+            if event.is_move() and not mouse["captured"] and ui is not None:
+                if over_ui:
+                    self.workspace.gizmo.hover = None
+                else:
+                    self.workspace.request_hover(x, y, viewport)
+                    self.workspace.clip_hover(x, y, viewport, 14.0 * ui.scale)
+            if event.is_move() and mouse.get("gizmo"):
+                self.workspace.clip_drag(x, y, viewport,
+                                         vertical=event.has_modifier(spy.KeyModifier.shift),
+                                         snap=ctrl)
+                return
             if event.is_move() and mouse["captured"]:
                 dx, dy = x - mouse["x"], y - mouse["y"]
                 mouse["x"], mouse["y"] = x, y

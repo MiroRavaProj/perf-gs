@@ -144,6 +144,10 @@ class TrainingApplication:
         self.learning_rate_schedule: LearningRateSchedule | None = None
         self.extinction_hardness_schedule: ExtinctionHardnessSchedule | None = None
         self.appearance_schedule: AppearanceSchedule | None = None
+        # Detail refinement (trainer.frontend.refine): the model to start from instead of the
+        # SfM points, and the training cameras to keep (None: all).
+        self.refine_seed: dict | None = None
+        self.refine_cameras: tuple[int, ...] | None = None
 
     @classmethod
     def from_cli(cls) -> "TrainingApplication":
@@ -168,6 +172,8 @@ class TrainingApplication:
         """Load the scene and resolve what depends on it; not the device, pipeline or viewer."""
         self.args.scene = str(scene_dir)
         self.scene_context = scene = load_scene_context(self.args, prepared)
+        if self.refine_seed is not None:
+            self.scene_context = scene = self._apply_refine(scene)
         from trainer.frontend.settings import SceneScale, apply_scene_scale, scale_summary
         scale = SceneScale(images=scene.camera_count,
                            points=int(scene.colmapScene.initial_points["means"].shape[0]))
@@ -192,6 +198,26 @@ class TrainingApplication:
             self._write_resolved_config()
             print("[auto-lens] " + json.dumps(dict(beta=strength, fit_contrasts=count,
                                                   total_wall_s=time.perf_counter() - start)), flush=True)
+
+    def _apply_refine(self, scene):
+        """A detail-refinement run: start from the finished model (not the SfM points) and,
+        for a region refinement, train only on the cameras that see it."""
+        from dataclasses import replace as dc_replace
+        seed = self.refine_seed
+        colmap = dc_replace(scene.colmapScene, initial_points=seed)
+        train = list(scene.train_indices)
+        if self.refine_cameras is not None:
+            wanted = set(self.refine_cameras)
+            chosen = [i for i in train if i in wanted]
+            if chosen:
+                train = chosen
+            print(f"[refine] region: {len(train)} of {len(scene.train_indices)} training cameras "
+                  "see the clip box", flush=True)
+        count = int(np.asarray(seed["means"]).shape[0])
+        print(f"[refine] starting from the trained model: {count:,} splats at "
+              f"{scene.width}x{scene.height}", flush=True)
+        return dc_replace(scene, colmapScene=colmap, initial_gaussian_count=count,
+                          train_indices=train)
 
     def _preset_resolution(self, scale) -> bool:
         """Quality tiers train large scenes on half-resolution photos (more detail for their splat
@@ -586,6 +612,7 @@ class TrainingApplication:
             mean_steps=config.position_lr_max_steps,
             iterations=config.schedule.optimization_steps,
             scale_rotation_decay=config.scale_rotation_lr_decay,
+            mean_start_scale=float(getattr(self.args, "position_lr_start_scale", 1.0)),
         )
 
         self.extinction_hardness_schedule = ExtinctionHardnessSchedule(

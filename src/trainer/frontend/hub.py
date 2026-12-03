@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
@@ -90,6 +91,17 @@ def _reveal_folder(folder: Path) -> None:
             raise OSError("xdg-open is not available")
         subprocess.Popen([opener, str(folder)], start_new_session=True)
 
+@dataclass
+class _RefineRun:
+    """A detail-refinement pass queued by the panel (see :mod:`trainer.frontend.refine`)."""
+
+    seed: dict
+    cameras: tuple[int, ...] | None
+    overrides: dict
+    label: str
+    backup: str
+
+
 class TrainingHub:
     def __init__(self, app: TrainingApplication) -> None:
         self.app = app
@@ -99,6 +111,7 @@ class TrainingHub:
         self._stbn_accepted = False
         from trainer.frontend.project_hub import ProjectController
         self.projects = ProjectController(self)
+        self._refine_pending: _RefineRun | None = None
 
     def _colmap_key(self, scene_dir, dataset):
         args = self.app.args
@@ -177,7 +190,8 @@ class TrainingHub:
                 if scene_dir is None:
                     print("[hub] window closed; exiting.")
                     return
-                self._hub_train_scene(scene_dir, setup)
+                refine, self._refine_pending = self._refine_pending, None
+                self._hub_train_scene(scene_dir, setup, refine=refine)
 
         self.app.run_with_viewer(serve)
 
@@ -253,6 +267,10 @@ class TrainingHub:
                         self._hub_dropped(str(folder))
             elif command == "load_dropped":
                 self._hub_load_pending_drop()
+            elif command == "refine_details":
+                scene = self._hub_request_refine()
+                if scene is not None:
+                    return scene
             elif command in ("train", "restart"):
                 scene = self._hub_request_training(restart=command == "restart")
                 if scene is not None:
@@ -328,9 +346,21 @@ class TrainingHub:
             return None
         return state.scene_dir
 
-    def _hub_train_scene(self, scene_dir: str, setup) -> None:
+    def _hub_train_scene(self, scene_dir: str, setup, refine=None) -> None:
         """Build and train one run on ``scene_dir``, feeding the running viewer.
-        Setup runs with rendering suspended (queue races); a failure leaves the hub usable."""
+        Setup runs with rendering suspended (queue races); a failure leaves the hub usable.
+        ``refine`` (a :class:`_RefineRun`) continues the finished model on sharper photos."""
+        import contextlib
+        with contextlib.ExitStack() as stack:
+            if refine is not None:
+                stack.callback(self._end_refine)
+            self._train_scene(scene_dir, setup, refine, stack)
+
+    def _end_refine(self) -> None:
+        self.app.refine_seed = None
+        self.app.refine_cameras = None
+
+    def _train_scene(self, scene_dir: str, setup, refine, stack) -> None:
         state = self.app._viewer.state
         print(f"[hub] training on {scene_dir}")
         started = time.perf_counter()
@@ -338,8 +368,10 @@ class TrainingHub:
         if not self._hub_ensure_stbn(setup):
             return
         state.reset_for_new_run()
-        state.training_initializing(setup.get("iters"))
-        state.begin_activity("Preparing training images and GPU buffers")
+        state.training_initializing(refine.overrides["iters"] if refine is not None
+                                    else setup.get("iters"))
+        state.begin_activity("Loading sharper photos for detail refinement" if refine is not None
+                             else "Preparing training images and GPU buffers")
         self.app.viewer.clear_stop_request()
         state.log(f"preparing training on {scene_dir}")
         self.app.viewer.suspend_rendering()
@@ -347,6 +379,12 @@ class TrainingHub:
             self.app._begin_repeat_run()
             # The panel's settings must become the run's args before anything reads them.
             self._apply_hub_setup(setup)
+            if refine is not None:
+                from trainer.frontend.refine import overridden
+                stack.enter_context(overridden(self.app.args, refine.overrides))
+                self.app.refine_seed, self.app.refine_cameras = refine.seed, refine.cameras
+                self._reconfigure_viewer_model()     # the model's SH degree may differ
+                state.log(f"[refine] {refine.label}")
             self.app.prepare_run(scene_dir, self._cached_colmap(scene_dir))
         except Exception as error:                     # noqa: BLE001
             self._hub_run_failed("building the run", error)
@@ -365,15 +403,119 @@ class TrainingHub:
         if summary is None:
             return
         self.projects.trained()
+        if refine is not None:
+            state.log(f"[refine] done; the model before refinement is kept at {refine.backup}")
         # The pipeline stays alive: Export writes it and the viewer keeps showing it.
         stopped = self.app.viewer.stop_requested()
         auto_export = self.app.paths.root / "output.ply"
         if (self.app.args.save_ply or self.app.args.compute_final_metrics) and auto_export.is_file():
             state.result_exported(str(auto_export.resolve()), auto_export.stat().st_size / 1024**2)
-        state.notify(f"Training stopped at iteration {summary.iterations:,}" if stopped
-                     else f"Training complete in "
+        what = "Detail refinement" if refine is not None else "Training"
+        state.notify(f"{what} stopped at iteration {summary.iterations:,}" if stopped
+                     else f"{what} complete in "
                           f"{format_duration(summary.wall_s)}", OK)
         state.log("Training finished")
+
+    def _hub_request_refine(self) -> "str | None":
+        """Check a refinement can run, prepare its seed and plan; the scene dir, or None."""
+        from trainer.frontend.refine import (
+            RefineOptions,
+            box_samples,
+            cameras_seeing_box,
+            fit_downsample,
+            refine_overrides,
+            target_downsample,
+        )
+        state = self.app._viewer.state
+        snap = state.snapshot()
+        ws = self.projects.workspace
+        opts: RefineOptions = getattr(ws, "refine", None) or RefineOptions()
+        if snap.training_live:
+            state.notify("Wait for training to finish before refining", WARN)
+            return None
+        if not snap.has_result or not state.scene_dir:
+            state.notify("Refining needs a trained model and its dataset", WARN)
+            return None
+        if self.projects.model_shift is not None:
+            state.notify("This model is not in the dataset's frame; train it here first", WARN)
+            return None
+        dataset = self._cached_colmap(state.scene_dir)
+        if dataset is None:
+            self._hub_preview_scene(state.scene_dir)
+            dataset = self._cached_colmap(state.scene_dir)
+        if dataset is None:
+            state.notify("The dataset could not be loaded", ERROR)
+            return None
+        cameras = [img.camera for img in dataset.images]
+        selection = None
+        if opts.region == "box":
+            if ws is None or not ws.clip.enabled:
+                state.notify("Turn on the clip box around the area to refine", WARN)
+                return None
+            up = ws.vertical()
+            pts = box_samples(ws.clip.center, ws.clip.axes(up), ws.clip.half)
+            selection = cameras_seeing_box(cameras, range(len(cameras)), pts)
+            if not selection:
+                state.notify("No photo sees the clip box", WARN)
+                return None
+        state.begin_activity("Reading the trained model")
+        try:
+            seed, backup = self._refine_seed()
+        except Exception as error:                     # noqa: BLE001
+            state.end_activity()
+            state.notify("Could not read the model to refine", ERROR)
+            report_exception("[refine] seed failed", error, state)
+            return None
+        state.end_activity()
+        ctx = self.app.scene_context
+        current = int(ctx.colmapScene.downsample if ctx is not None else dataset.downsample)
+        width, height = ((ctx.width, ctx.height) if ctx is not None
+                         else dataset.images[0].camera.image_size)
+        n_images = len(selection) if selection is not None else len(cameras)
+        wanted = target_downsample(current, opts.resolution)
+        from trainer.frontend.app import host_memory_bytes
+        ds, note = fit_downsample(wanted, current, n_images, width, height, host_memory_bytes())
+        if note:
+            state.notify(note, WARN)
+        rest = seed.get("features_rest")
+        overrides = refine_overrides(opts, current_splats=len(seed["means"]), downsample=ds,
+                                     max_capacity=max(self.app.args.max_splats,
+                                                      int(len(seed["means"]) * opts.growth)))
+        if getattr(self.app.args, "image_residency", "stream") == "gpu":
+            from trainer.backend.memory.budget import available_bytes
+            factor = current / ds
+            target_bytes = n_images * width * height * factor * factor * 4
+            avail = available_bytes(getattr(self.app.args, "vram_budget_gib", 0.0),
+                                    self.app.device.info.adapter_name)
+            if avail is not None and target_bytes > 0.4 * avail:
+                overrides["image_residency"] = "stream"     # sharper photos stay in RAM
+        if rest is not None and rest.size:
+            overrides["sh_degree"] = int(round(((rest.shape[1] // 3) + 1) ** 0.5)) - 1
+        else:
+            overrides["sh_degree"] = 0
+        label = (f"{opts.label()}: photos at 1/{ds} (training used 1/{current}), "
+                 f"{n_images} photos, up to {overrides['max_splats']:,} splats")
+        self._refine_pending = _RefineRun(seed=seed, cameras=tuple(selection) if selection else None,
+                                          overrides=overrides, label=label, backup=str(backup))
+        state.notify(f"Refining details: {opts.label()}", OK)
+        return state.scene_dir
+
+    def _refine_seed(self):
+        """The model to refine as a load_ply dict, and where its pre-refinement copy lives."""
+        from trainer.backend.export import save_ply
+        from trainer.data.ply import load_ply
+        if self.app.pipeline is not None:
+            backup = self.app.paths.root / "before_refine.ply"
+            self.app.viewer.suspend_rendering()
+            try:
+                save_ply(self.app._pipeline, backup)
+            finally:
+                self.app.viewer.resume_rendering()
+        elif self.projects.model_file:
+            backup = Path(self.projects.model_file)
+        else:
+            raise FileNotFoundError("no trained model in memory or on disk")
+        return load_ply(backup), backup
 
     def _stbn_download_needed(self, setup) -> bool:
         """Whether the run samples NVIDIA's STBN masks and they are not cached yet."""
@@ -513,6 +655,9 @@ class TrainingHub:
         state = self.app._viewer.state
         for change in setup.apply_to(self.app.args):
             state.log(f"[setup] {change}")
+        self._reconfigure_viewer_model()
+
+    def _reconfigure_viewer_model(self) -> None:
         self.app.viewer.reconfigure_model(
             sh_degree=self.app.args.sh_degree,
             mip_enabled=self.app.args.mip_splatting,

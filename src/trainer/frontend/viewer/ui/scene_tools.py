@@ -59,6 +59,10 @@ class SceneToolsUI:
         self._utm_south = False
         self._cam_cache: tuple[int, np.ndarray] | None = None
         self.hovering_map = False
+        self._map_press: tuple[float, float] | None = None
+        self._map_drag = False
+        self._map_hover = None
+        self._box_cams: tuple | None = None
         self._shown = False         # the viewport tools drew last frame (a model is on screen)
 
     # ---- helpers -----------------------------------------------------------------------------
@@ -140,6 +144,19 @@ class SceneToolsUI:
                 imgui.text_disabled("Set a georeference (CRS) first")
             imgui.end_menu()
         imgui.end_menu()
+
+    def _box_around_view(self) -> None:
+        """A box at the orbit pivot, as wide as a third of the view: a quick start for
+        isolating what you are looking at."""
+        ws = self.ws
+        cam = ws.rig.cam
+        width = max(ws.metres_per_pixel_at_pivot(max(1.0, float(self.st._viewport.h)))
+                    / max(ws.scale(), 1e-12) * float(self.st._viewport.h) * 0.33, 1e-3)
+        ws.clip.center = np.asarray(cam.pivot, dtype=np.float64).copy()
+        ws.clip.half = np.array([width, width, width * 0.6])
+        ws.clip.enabled = True
+        ws.clip_edit = True
+        self._changed()
 
     def _toggle_clip(self) -> None:
         ws = self.ws
@@ -317,19 +334,94 @@ class SceneToolsUI:
         ws = self.ws
         if not ws.clip.enabled:
             return
-        axes = ws.clip.axes(ws.vertical())
+        sc = self.st.scale
+        up = ws.vertical()
+        axes = ws.clip.axes(up)
         c, h = np.asarray(ws.clip.center), np.asarray(ws.clip.half)
         corners = [c + axes[0] * sx * h[0] + axes[1] * sy * h[1] + axes[2] * sz * h[2]
                    for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]
         project = ws.projector(vp)
         pts = [project(p) for p in corners]
-        col = self._u32(1.0, 0.62, 0.25, 0.85)
+        editing = ws.clip_editing
+        col = self._u32(1.0, 0.62, 0.25, 0.95 if editing else 0.85)
         for i in range(8):
             for bit in (1, 2, 4):
                 j = i | bit
                 if j != i and pts[i] is not None and pts[j] is not None:
                     draw.add_line(imgui.ImVec2(pts[i][0], pts[i][1]),
-                                  imgui.ImVec2(pts[j][0], pts[j][1]), col, 1.4 * self.st.scale)
+                                  imgui.ImVec2(pts[j][0], pts[j][1]), col,
+                                  (1.8 if editing else 1.4) * sc)
+        if not editing:
+            return
+        self._clip_handles(draw, ws.clip_handles(vp), project, sc)
+
+    def _clip_handles(self, draw, handles, project, sc) -> None:
+        """Gizmo handles: axis-coloured face dots, the centre (move) and the rotate knob."""
+        from imgui_bundle import imgui
+        from trainer.frontend.viewer import tools as T
+        ws = self.ws
+        g = ws.gizmo
+        up = ws.vertical()
+        hot = g.active or g.hover
+        axis_cols = ((0.95, 0.36, 0.36), (0.42, 0.85, 0.42), (0.38, 0.62, 1.0))
+        # Rotation: a ring at the top face and a stalk to the knob.
+        top = np.asarray(ws.clip.center) + up * float(ws.clip.half[2])
+        knob = g.rotate_knob(up)
+        r = float(np.linalg.norm(knob - top))
+        a, b = M.plane_basis(up)
+        ring = [project(top + (a * math.cos(t) + b * math.sin(t)) * r)
+                for t in np.linspace(0, 2 * math.pi, 49)]
+        rot_hot = hot is not None and hot.kind == T.ROTATE
+        ring_col = self._u32(1.0, 0.8, 0.3, 0.75 if rot_hot else 0.28)
+        for p0, p1 in zip(ring[:-1], ring[1:]):
+            if p0 is not None and p1 is not None:
+                draw.add_line(imgui.ImVec2(p0[0], p0[1]), imgui.ImVec2(p1[0], p1[1]), ring_col,
+                              (2.2 if rot_hot else 1.2) * sc)
+        pt, pk = project(top), project(knob)
+        if pt is not None and pk is not None:
+            draw.add_line(imgui.ImVec2(pt[0], pt[1]), imgui.ImVec2(pk[0], pk[1]),
+                          self._u32(1.0, 0.8, 0.3, 0.6), 1.2 * sc)
+        for handle, p in handles:
+            if p is None:
+                continue
+            is_hot = hot is not None and hot.key == handle.key
+            rad = (8.5 if is_hot else 6.0) * sc
+            pos = imgui.ImVec2(p[0], p[1])
+            if handle.kind == T.FACE:
+                colr = axis_cols[handle.axis]
+                draw.add_circle_filled(pos, rad + 1.5 * sc, self._u32(0, 0, 0, 0.55))
+                draw.add_circle_filled(pos, rad, self._u32(*colr, 1.0 if is_hot else 0.9))
+            elif handle.kind == T.MOVE:
+                draw.add_circle_filled(pos, rad + 2.5 * sc, self._u32(0, 0, 0, 0.5))
+                draw.add_circle(pos, rad + 1.0 * sc, self._u32(1, 1, 1, 0.95), 20, 2.0 * sc)
+                arm = rad + 6 * sc
+                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    draw.add_line(imgui.ImVec2(p[0] + dx * rad * 0.4, p[1] + dy * rad * 0.4),
+                                  imgui.ImVec2(p[0] + dx * arm, p[1] + dy * arm),
+                                  self._u32(1, 1, 1, 0.9), 1.6 * sc)
+            elif handle.kind == T.ROTATE:
+                draw.add_circle_filled(pos, rad + 1.5 * sc, self._u32(0, 0, 0, 0.55))
+                draw.add_circle_filled(pos, rad, self._u32(1.0, 0.8, 0.3, 1.0))
+                draw.add_circle(pos, rad * 0.55, self._u32(0.2, 0.12, 0.0, 0.9), 12, 1.4 * sc)
+        # Live readout while dragging (or hovering a handle).
+        if hot is not None:
+            sizes = ws.clip.half * 2.0 * ws.scale()
+            unit = ws.unit()
+            if hot.kind == T.ROTATE:
+                text = f"Yaw {ws.clip.yaw_deg:.0f}°   (Ctrl: 15° steps)"
+            elif hot.kind == T.MOVE:
+                text = "Move   (Shift: up / down)"
+            else:
+                text = ("  x  ".join(M.format_length(float(v), unit) for v in sizes))
+            m = imgui.get_mouse_pos()
+            imgui.push_font(self.st.font_regular, self.st.font_size * 0.85)
+            ts = imgui.calc_text_size(text)
+            x, y = m.x + 16 * sc, m.y + 14 * sc
+            draw.add_rect_filled(imgui.ImVec2(x - 6 * sc, y - 3 * sc),
+                                 imgui.ImVec2(x + ts.x + 6 * sc, y + ts.y + 3 * sc),
+                                 self._u32(0.08, 0.08, 0.1, 0.85), 5 * sc)
+            draw.add_text(imgui.ImVec2(x, y), self._u32(1, 1, 1, 0.96), text)
+            imgui.pop_font()
 
     def _scale_bar(self, draw, vp) -> None:
         from imgui_bundle import imgui
@@ -484,14 +576,18 @@ class SceneToolsUI:
             else:
                 flags_ = imgui.ImDrawFlags_.closed.value if m.kind == M.AREA else 0
                 draw.add_polyline(pts, self._u32(*m.color, 0.95), 2.0 * sc, flags_)
-        # Clip box footprint.
+        # Clip box footprint (with handles while editing).
+        map_handles = []
         if ws.clip.enabled:
             axes = ws.clip.axes(ws.vertical())
             c, h = ws.clip.center, ws.clip.half
             ring = [to_px(c + axes[0] * sx * h[0] + axes[1] * sy * h[1])
                     for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
-            draw.add_polyline(ring, self._u32(1.0, 0.62, 0.25, 0.9), 1.5 * sc,
+            draw.add_convex_poly_filled(ring, self._u32(1.0, 0.62, 0.25, 0.10))
+            draw.add_polyline(ring, self._u32(1.0, 0.62, 0.25, 0.95), 1.8 * sc,
                               imgui.ImDrawFlags_.closed.value)
+            if ws.clip_editing:
+                map_handles = self._map_clip_handles(draw, to_px, sc)
         # The camera: position and viewing direction.
         eye = to_px(cam.eye)
         fwd = np.asarray(cam.forward, dtype=np.float64)
@@ -537,18 +633,90 @@ class SceneToolsUI:
         # Interaction: wheel zooms the map, a click flies the camera there.
         imgui.invisible_button("##mapinput", imgui.ImVec2(size, size))
         self.hovering_map = imgui.is_item_hovered()
+        m = imgui.get_mouse_pos()
+        up = ws.vertical()
+
+        def map_point(height: float) -> np.ndarray:
+            px, py = centre[0] + (m.x - cx) * mpp, centre[1] - (m.y - cy) * mpp
+            return from_plan(px, py, height)
+        clip_h = float(ws.clip.center[2]) if ws.georef.georeferenced else float(ws.clip.center @ up)
+        if imgui.is_item_activated():
+            self._map_press = (m.x, m.y)
+            hit = ws.gizmo.hit(map_handles, m.x, m.y, 10 * sc) if map_handles else None
+            if hit is not None and ws.gizmo.begin(hit, *ws.plan_ray(map_point(clip_h)), up):
+                self._map_drag = True
+        if self._map_drag:
+            if imgui.is_item_active():
+                ws.clip_drag_ray(*ws.plan_ray(map_point(clip_h)),
+                                 snap=imgui.get_io().key_ctrl)
+            else:
+                ws.clip_release()
+                self._map_drag = False
+        elif imgui.is_item_deactivated() and self._map_press is not None:
+            if abs(m.x - self._map_press[0]) + abs(m.y - self._map_press[1]) < 5:
+                height = float(np.dot(pivot, up)) if not ws.georef.georeferenced else pivot[2]
+                ws.fly_to_point(map_point(height))
+            self._map_press = None
         if self.hovering_map:
             wheel = imgui.get_io().mouse_wheel
             if wheel:
                 ws.map.metres_per_px = float(np.clip(mpp * (0.8 ** wheel), 1e-4, 1e5))
-            imgui.set_tooltip("Click: fly there   Wheel: zoom map")
-            if imgui.is_item_clicked(0):
-                m = imgui.get_mouse_pos()
-                px, py = centre[0] + (m.x - cx) * mpp, centre[1] - (m.y - cy) * mpp
-                height = float(np.dot(pivot, ws.vertical())) if not ws.georef.georeferenced else pivot[2]
-                ws.fly_to_point(from_plan(px, py, height))
+            self._map_hover = (ws.gizmo.hit(map_handles, m.x, m.y, 10 * sc)
+                               if map_handles and not self._map_drag else None)
+            if self._map_drag or self._map_hover is not None:
+                imgui.set_mouse_cursor(imgui.MouseCursor_.hand.value)
+                imgui.set_tooltip(self._handle_tip(ws.gizmo.active or self._map_hover))
+            else:
+                imgui.set_tooltip("Click: fly there   Wheel: zoom map"
+                                  + ("   Drag the box handles to edit it" if map_handles else ""))
+        else:
+            self._map_hover = None
         imgui.end()
         imgui.pop_style_var(2)
+
+    def _map_clip_handles(self, draw, to_px, sc) -> list:
+        """Draw the box's plan handles; returns them as (handle, (x, y)) for hit tests."""
+        from imgui_bundle import imgui
+        from trainer.frontend.viewer import tools as T
+        ws = self.ws
+        up = ws.vertical()
+        hot = ws.gizmo.active or self._map_hover
+        out = []
+        knob = None
+        for handle, p in ws.gizmo.positions(up, corners=True):
+            if handle.kind == T.FACE and handle.axis == 2:
+                continue                       # height is edited in the 3D view
+            q = to_px(p)
+            out.append((handle, (q.x, q.y)))
+            is_hot = hot is not None and hot.key == handle.key
+            r = (6.0 if is_hot else 4.2) * sc
+            if handle.kind == T.ROTATE:
+                knob = q
+                colr = (1.0, 0.8, 0.3)
+            elif handle.kind == T.MOVE:
+                colr = (1.0, 1.0, 1.0)
+            elif handle.kind == T.CORNER:
+                colr = (1.0, 0.62, 0.25)
+            else:
+                colr = ((0.95, 0.36, 0.36), (0.42, 0.85, 0.42))[handle.axis]
+            draw.add_circle_filled(q, r + 1.4 * sc, self._u32(0, 0, 0, 0.6))
+            if handle.kind == T.CORNER:
+                draw.add_rect_filled(imgui.ImVec2(q.x - r, q.y - r), imgui.ImVec2(q.x + r, q.y + r),
+                                     self._u32(*colr, 1.0))
+            else:
+                draw.add_circle_filled(q, r, self._u32(*colr, 1.0))
+        if knob is not None:
+            c = to_px(ws.clip.center)
+            draw.add_line(c, knob, self._u32(1.0, 0.8, 0.3, 0.5), 1.0 * sc)
+        return out
+
+    @staticmethod
+    def _handle_tip(handle) -> str:
+        from trainer.frontend.viewer import tools as T
+        if handle is None:
+            return ""
+        return {T.MOVE: "Drag: move the box", T.ROTATE: "Drag: rotate (Ctrl: 15° steps)",
+                T.CORNER: "Drag: resize two sides", T.FACE: "Drag: resize this side"}[handle.kind]
 
     def _draw_tiles(self, draw, x0, y0, size, centre, mpp) -> str:
         """Basemap tiles under the plan; returns the attribution ('' when none drawn)."""
@@ -608,10 +776,95 @@ class SceneToolsUI:
     def sections(self, view, info) -> None:
         if not info.has_data:
             return
+        self._refine_section(view)
         self._measure_section()
         self._views_section()
         self._clip_section()
         self._georef_section()
+
+    def _refine_section(self, view) -> None:
+        """Detail refinement: continue the finished model on sharper photos."""
+        from imgui_bundle import imgui
+        from trainer.frontend.refine import RESOLUTIONS
+        from trainer.frontend.viewer.ui.studio import TEXT_DIM, _label
+        st, ws = self.st, self.ws
+        if not (getattr(view, "has_result", False) and getattr(view, "trainable", False)):
+            return
+        opts = ws.refine
+        if not st._section("Refine details", self._icon("WAND_MAGIC_SPARKLES"),
+                           default_open=False, summary=opts.resolution):
+            return
+        imgui.push_style_color(imgui.Col_.text.value, self._u32(*TEXT_DIM))
+        imgui.text_wrapped("Sharp from afar but soft up close? The model was trained on "
+                           "downsampled photos. Refining continues it on sharper photos, "
+                           "splitting splats where finer detail shows up.")
+        imgui.pop_style_color()
+        imgui.spacing()
+        label_w = 92.0 * st.scale
+
+        def row(caption: str) -> None:
+            imgui.align_text_to_frame_padding()
+            imgui.text_unformatted(caption)
+            imgui.same_line(label_w)
+            imgui.set_next_item_width(-1)
+
+        row("Photos")
+        names = {"2x": "2x training resolution", "full": "Full resolution"}
+        if imgui.begin_combo("##refres", names[opts.resolution]):
+            for r in RESOLUTIONS:
+                if imgui.selectable(names[r], r == opts.resolution)[0]:
+                    opts.resolution = r
+            imgui.end_combo()
+        row("Area")
+        regions = {"all": "Whole scene", "box": "Inside the clip box"}
+        if imgui.begin_combo("##refregion", regions[opts.region]):
+            for r, text in regions.items():
+                if imgui.selectable(text, r == opts.region)[0]:
+                    opts.region = r
+                    if r == "box" and not ws.clip.enabled:
+                        self._toggle_clip()
+            imgui.end_combo()
+        if opts.region == "box":
+            n, total = self._photos_seeing_box()
+            imgui.push_style_color(imgui.Col_.text.value, self._u32(*TEXT_DIM))
+            imgui.text_wrapped(f"{n} of {total} photos see the box. Fewer photos: sharper "
+                               "resolution fits in memory and the minutes go where you look."
+                               if total else "Turn on and place the clip box (Tools > Clip box).")
+            imgui.pop_style_color()
+        row("Steps")
+        changed, v = imgui.slider_int("##refsteps", int(opts.steps), 1000, 15000, "%d")
+        if changed:
+            opts.steps = int(round(v / 500.0) * 500)
+        row("More splats")
+        changed, v = imgui.slider_float("##refgrow", float(opts.growth), 1.0, 3.0, "up to x%.1f")
+        if changed:
+            opts.growth = float(v)
+        changed, v = imgui.checkbox("Split splats where detail is missing", opts.densify)
+        if changed:
+            opts.densify = v
+        imgui.spacing()
+        busy = bool(getattr(view, "training_live", False) or getattr(view, "busy", False))
+        if st._primary_button(_label(self._icon("WAND_MAGIC_SPARKLES"), "Refine details"),
+                              enabled=not busy):
+            self._request("refine_details")
+        if imgui.is_item_hovered():
+            imgui.set_tooltip("Continue training this model on sharper photos. The current "
+                              "model is kept as before_refine.ply in its run folder.")
+
+    def _photos_seeing_box(self) -> tuple[int, int]:
+        """(photos that see the clip box, all photos), cached per box edit."""
+        from trainer.frontend.refine import box_samples, cameras_seeing_box
+        ws = self.ws
+        cams = [c for s in ws.rig.sets for _, c in s.cameras]
+        if not ws.clip.enabled or not cams:
+            return 0, len(cams)
+        key = (ws.revision, len(cams), tuple(np.round(ws.clip.center, 4)),
+               tuple(np.round(ws.clip.half, 4)), round(ws.clip.yaw_deg, 2))
+        if self._box_cams is None or self._box_cams[0] != key:
+            up = ws.vertical()
+            pts = box_samples(ws.clip.center, ws.clip.axes(up), ws.clip.half)
+            self._box_cams = (key, len(cameras_seeing_box(cams, range(len(cams)), pts)))
+        return self._box_cams[1], len(cams)
 
     def _measure_section(self) -> None:
         from imgui_bundle import imgui
@@ -776,10 +1029,23 @@ class SceneToolsUI:
             else:
                 clip.enabled = on
                 self._changed()
+        changed, edit = imgui.checkbox("Edit with handles in the view and map", ws.clip_edit)
+        if changed:
+            ws.clip_edit = edit
+        if ws.clip_editing:
+            from trainer.frontend.viewer.ui.studio import TEXT_DIM
+            imgui.push_style_color(imgui.Col_.text.value, self._u32(*TEXT_DIM))
+            imgui.text_wrapped("Drag the coloured dots to resize a side, the centre to move "
+                               "(Shift: up/down), the yellow knob to rotate (Ctrl: 15° steps).")
+            imgui.pop_style_color()
         if st._button("Fit box to model"):
             pts = ws.points()
             if pts is not None and clip.fit(pts, ws.vertical()):
                 self._changed()
+        imgui.same_line()
+        if st._button("Box around view", tooltip="Centre the box on the orbit pivot, sized to "
+                      "what is on screen"):
+            self._box_around_view()
         speed = float(max(np.max(clip.half), 1e-3)) * 0.005
         label_w = 92.0 * st.scale
 
