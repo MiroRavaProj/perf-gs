@@ -23,12 +23,15 @@ if TYPE_CHECKING:
     from trainer.frontend.viewer.workspace import Workspace
 
 TOOL_ICONS = {"": "ARROW_POINTER", M.POINT: "LOCATION_DOT", M.DISTANCE: "RULER",
-              M.POLYLINE: "ROUTE", M.AREA: "DRAW_POLYGON", M.HEIGHT: "RULER_VERTICAL"}
+              M.POLYLINE: "ROUTE", M.AREA: "DRAW_POLYGON", M.HEIGHT: "RULER_VERTICAL",
+              M.VOLUME: "CUBES", M.SECTION: "CHART_AREA"}
 TOOL_HINTS = {"": "Navigate", M.POINT: "Point / note (click)",
               M.DISTANCE: "Distance (click two points)",
               M.POLYLINE: "Polyline (click points, double-click / Enter to finish)",
               M.AREA: "Area (click the outline, double-click / Enter to close)",
-              M.HEIGHT: "Height difference (click two points)"}
+              M.HEIGHT: "Height difference (click two points)",
+              M.VOLUME: "Volume: click the outline of a pile / pit, double-click / Enter to close",
+              M.SECTION: "Cross-section: click the two ends of the profile line"}
 MAX_TILES = 48
 
 
@@ -63,6 +66,8 @@ class SceneToolsUI:
         self._map_drag = False
         self._map_hover = None
         self._box_cams: tuple | None = None
+        from trainer.frontend.viewer.ui.photos import PhotoCache
+        self._photos = PhotoCache()
         self._shown = False         # the viewport tools drew last frame (a model is on screen)
 
     # ---- helpers -----------------------------------------------------------------------------
@@ -108,6 +113,16 @@ class SceneToolsUI:
         if imgui.menu_item_simple(_label(I("DOWNLOAD"), "Export measurements..."), None, False,
                                   bool(self.ws.measures.items)):
             self._request("export_measurements")
+        idle = view.has_result and not view.training_live and not view.busy
+        if imgui.menu_item_simple(_label(I("MAP"), "Export orthophoto + elevation..."), None,
+                                  False, idle):
+            self._request("export_ortho")
+        if imgui.menu_item_simple(_label(I("FILM"), "Record tour video..."), None, False,
+                                  idle and len(self.ws.views) >= 2):
+            self._request("export_video")
+        if imgui.menu_item_simple(_label(I("CODE_COMPARE"), "Compare with another model..."),
+                                  None, False, idle):
+            self._request("compare_open")
         imgui.separator()
 
     def tools_menu(self) -> None:
@@ -120,6 +135,12 @@ class SceneToolsUI:
             label = _label(I(TOOL_ICONS[tool]), M.LABELS.get(tool, "Navigate"))
             if imgui.menu_item_simple(label, None, ws.measures.tool == tool):
                 ws.measures.set_tool(tool)
+        imgui.separator()
+        if imgui.menu_item_simple(_label(I("IMAGES"), "Inspect photos (click the model)"), None,
+                                  ws.inspect):
+            self._toggle_inspect()
+        if imgui.menu_item_simple(_label(I("GAUGE"), "Check model against photos"), None, False):
+            self._request("quality_check")
         imgui.separator()
         if imgui.menu_item_simple(_label(I("BOOKMARK"), "Save current view"), "B"):
             ws.save_view()
@@ -178,12 +199,19 @@ class SceneToolsUI:
             self.hovering_map = False
             return
         draw = imgui.get_background_draw_list()
+        self._photo_overlay(draw, vp)
         self._measurements_3d(draw, vp)
+        self._inspect_marker(draw, vp)
         self._clip_outline(draw, vp)
         self._scale_bar(draw, vp)
         if self.ws.georef.georeferenced:
             self._compass(draw, vp)
         self._toolbar(vp)
+        if self.ws.compare_split >= 0.0:
+            self.ws.compare_split = self._divider("compare", self.ws.compare_split, vp,
+                                                  self.ws.compare_label or "other model", "current")
+        elif self.ws.overlay is not None and self.ws.overlay_mode == "swipe":
+            self.ws.overlay_split = self._divider("photo", self.ws.overlay_split, vp, "photo", "model")
         self.hovering_map = False
         if self.ws.map.visible:
             self._minimap(vp)
@@ -216,6 +244,8 @@ class SceneToolsUI:
                     imgui.push_style_color(imgui.Col_.button.value, self._u32(*ACCENT))
                 if imgui.button(f"{self._icon(TOOL_ICONS[tool])}##tool{tool}", size):
                     ws.measures.set_tool(tool)
+                    if tool:
+                        ws.inspect = False
                 if active:
                     imgui.pop_style_color()
                 if imgui.is_item_hovered():
@@ -226,6 +256,8 @@ class SceneToolsUI:
                     imgui.same_line()
             imgui.text_disabled("|")
             for icon, on, tip, action in (
+                    ("IMAGES", ws.inspect, "Photo inspector: click the model to see the photos "
+                     "of that spot", self._toggle_inspect),
                     ("CROP", ws.clip.enabled, "Clip box: hide everything outside it", self._toggle_clip),
                     ("BOOKMARK", False, "Save this view (B)", lambda: ws.save_view()),
                     ("MAP", ws.map.visible, "Minimap",
@@ -275,7 +307,7 @@ class SceneToolsUI:
             if len(screen) != len(pts) or not screen:
                 continue
             width = (3.0 if selected else 2.0) * sc
-            closed = m.kind == M.AREA and len(screen) >= 3
+            closed = m.kind in (M.AREA, M.VOLUME) and len(screen) >= 3
             if closed:
                 try:
                     draw.add_concave_poly_filled(screen, self._u32(*col, 0.18))
@@ -294,6 +326,19 @@ class SceneToolsUI:
                 flags = imgui.ImDrawFlags_.closed.value if closed else 0
                 draw.add_polyline(screen, self._u32(0, 0, 0, 0.55), width + 2.0 * sc, flags)
                 draw.add_polyline(screen, self._u32(*col, 0.95), width, flags)
+            if m.kind == M.SECTION and len(m.points) >= 2 and "max" in m.extra:
+                # The profile's vertical plane, from the lowest to the highest surface point.
+                a, b = m.array()[:2]
+                lo = float(m.extra["min"]) - float(a @ up)
+                hi = float(m.extra["max"]) - float(a @ up)
+                b_lo = b + up * (lo - float((b - a) @ up))
+                b_hi = b + up * (hi - float((b - a) @ up))
+                quad = [project(a + up * lo), project(b_lo), project(b_hi), project(a + up * hi)]
+                if all(q is not None for q in quad):
+                    qv = [imgui.ImVec2(q[0], q[1]) for q in quad]
+                    draw.add_convex_poly_filled(qv, self._u32(*col, 0.10))
+                    draw.add_polyline(qv, self._u32(*col, 0.55), 1.2 * sc,
+                                      imgui.ImDrawFlags_.closed.value)
             for p in screen:
                 draw.add_circle_filled(p, 4.2 * sc, self._u32(0, 0, 0, 0.6))
                 draw.add_circle_filled(p, 3.0 * sc, self._u32(*col, 1.0))
@@ -307,7 +352,10 @@ class SceneToolsUI:
                     text = f"{m.label}: {text}"
             if not text:
                 continue
-            if m.kind == M.AREA:
+            if m.note and m.kind == M.POINT:
+                first = m.note.strip().splitlines()[0] if m.note.strip() else ""
+                text = f"{text}  -  {first[:60]}" if first else text
+            if m.kind in (M.AREA, M.VOLUME):
                 anchor = imgui.ImVec2(sum(p.x for p in screen) / len(screen),
                                       sum(p.y for p in screen) / len(screen))
             elif m.kind == M.POINT:
@@ -506,8 +554,13 @@ class SceneToolsUI:
         if self._cam_cache is None or self._cam_cache[0] != key:
             from trainer.frontend.viewer.camera import camera_pose
             eyes = [camera_pose(c.view_matrix)[0] for s in rig.sets for _, c in s.cameras]
-            self._cam_cache = (key, np.asarray(eyes, dtype=np.float64).reshape(-1, 3))
+            names = [n for s in rig.sets for n, _ in s.cameras]
+            self._cam_cache = (key, np.asarray(eyes, dtype=np.float64).reshape(-1, 3), names)
         return self._cam_cache[1]
+
+    def _camera_names(self) -> list[str]:
+        self._camera_eyes()
+        return self._cam_cache[2]
 
     def _minimap(self, vp) -> None:
         from imgui_bundle import imgui
@@ -563,9 +616,24 @@ class SceneToolsUI:
                     gy += step
         # Capture cameras.
         eyes = self._camera_eyes()
-        for e in eyes[:: max(1, len(eyes) // 1500)]:
-            p = to_px(e)
-            draw.add_circle_filled(p, 1.8 * sc, self._u32(0.35, 0.8, 1.0, 0.75))
+        quality = ws.photo_quality
+        if quality:
+            from trainer.frontend.viewer.exports import quality_color
+            vals = np.array(list(quality.values()))
+            lo, hi = float(np.percentile(vals, 5)), float(np.percentile(vals, 95))
+            for e, name in zip(eyes, self._camera_names()):
+                db = quality.get(name)
+                if db is not None:
+                    draw.add_circle_filled(to_px(e), 2.6 * sc, self._u32(*quality_color(db, lo, hi), 0.95))
+        else:
+            for e in eyes[:: max(1, len(eyes) // 1500)]:
+                p = to_px(e)
+                draw.add_circle_filled(p, 1.8 * sc, self._u32(0.35, 0.8, 1.0, 0.75))
+        if ws.overlay is not None:
+            names = self._camera_names()
+            if ws.overlay.name in names:
+                p = to_px(eyes[names.index(ws.overlay.name)])
+                draw.add_circle(p, 5 * sc, self._u32(1, 1, 1, 0.95), 16, 2 * sc)
         # Measurements.
         for m in ws.measures.items:
             if not m.visible:
@@ -778,6 +846,8 @@ class SceneToolsUI:
             return
         self._refine_section(view)
         self._measure_section()
+        self._photos_section()
+        self._products_section(view)
         self._views_section()
         self._clip_section()
         self._georef_section()
@@ -866,6 +936,257 @@ class SceneToolsUI:
             self._box_cams = (key, len(cameras_seeing_box(cams, range(len(cams)), pts)))
         return self._box_cams[1], len(cams)
 
+    # ---- photo inspector, quality, products ------------------------------------------------
+
+    def _toggle_inspect(self) -> None:
+        ws = self.ws
+        ws.inspect = not ws.inspect
+        if ws.inspect:
+            ws.measures.set_tool("")
+        else:
+            ws.inspect_point = None
+
+    def _photo_tex(self, name: str, max_px: int):
+        return self._photos.texture(self.st._device, self.ws.photo_path(name), max_px)
+
+    def _photo_overlay(self, draw, vp) -> None:
+        """The photo over the render from its own camera: swipe (photo left of the divider)
+        or blend. The vertical field of view matches, so the photo spans the view's height."""
+        from imgui_bundle import imgui
+        from slangpy.ui import imgui_bundle as bridge
+        ws = self.ws
+        hit = ws.overlay
+        if hit is None:
+            return
+        got = self._photo_tex(hit.name, 2048)
+        if got is None:
+            return
+        tex, (pw, ph) = got
+        h = vp.h
+        w = h * pw / max(ph, 1)
+        x0 = vp.x + (vp.w - w) * 0.5
+        alpha = ws.overlay_opacity if ws.overlay_mode == "blend" else 1.0
+        if ws.overlay_mode == "swipe":
+            draw.push_clip_rect(imgui.ImVec2(vp.x, vp.y),
+                                imgui.ImVec2(vp.x + vp.w * ws.overlay_split, vp.y + vp.h), True)
+        draw.add_image(bridge.texture_ref(tex), imgui.ImVec2(x0, vp.y), imgui.ImVec2(x0 + w, vp.y + h),
+                       imgui.ImVec2(0, 0), imgui.ImVec2(1, 1), self._u32(1, 1, 1, alpha))
+        if ws.overlay_mode == "swipe":
+            draw.pop_clip_rect()
+
+    def _inspect_marker(self, draw, vp) -> None:
+        from imgui_bundle import imgui
+        ws = self.ws
+        if ws.inspect_point is None:
+            return
+        q = ws.projector(vp)(ws.inspect_point)
+        if q is None:
+            return
+        sc = self.st.scale
+        c = imgui.ImVec2(q[0], q[1])
+        draw.add_circle(c, 9 * sc, self._u32(0, 0, 0, 0.6), 24, 4 * sc)
+        draw.add_circle(c, 9 * sc, self._u32(0.35, 0.85, 1.0, 1.0), 24, 2 * sc)
+        draw.add_circle_filled(c, 2.5 * sc, self._u32(0.35, 0.85, 1.0, 1.0))
+
+    def _divider(self, key: str, frac: float, vp, left: str, right: str) -> float:
+        """A draggable vertical divider across the viewport; returns its new position."""
+        from imgui_bundle import imgui
+        sc = self.st.scale
+        x = vp.x + vp.w * frac
+        draw = imgui.get_foreground_draw_list()
+        W = imgui.WindowFlags_
+        flags = (W.no_decoration.value | W.no_move.value | W.no_saved_settings.value
+                 | W.no_background.value | W.no_focus_on_appearing.value | W.no_nav.value)
+        hw, hh = 26 * sc, 44 * sc
+        imgui.set_next_window_pos(imgui.ImVec2(x - hw * 0.5, vp.y + vp.h * 0.5 - hh * 0.5))
+        imgui.set_next_window_size(imgui.ImVec2(hw, hh))
+        imgui.push_style_var(imgui.StyleVar_.window_padding.value, imgui.ImVec2(0, 0))
+        if imgui.begin(f"##divider_{key}", None, flags)[0]:
+            imgui.invisible_button(f"##div{key}", imgui.ImVec2(hw, hh))
+            if imgui.is_item_hovered() or imgui.is_item_active():
+                imgui.set_mouse_cursor(imgui.MouseCursor_.resize_ew.value)
+            if imgui.is_item_active():
+                frac = float(np.clip((imgui.get_mouse_pos().x - vp.x) / max(vp.w, 1.0), 0.02, 0.98))
+        imgui.end()
+        imgui.pop_style_var()
+        x = vp.x + vp.w * frac
+        draw.add_line(imgui.ImVec2(x, vp.y), imgui.ImVec2(x, vp.y + vp.h), self._u32(1, 1, 1, 0.9), 2 * sc)
+        c = imgui.ImVec2(x, vp.y + vp.h * 0.5)
+        draw.add_rect_filled(imgui.ImVec2(c.x - 9 * sc, c.y - 18 * sc), imgui.ImVec2(c.x + 9 * sc, c.y + 18 * sc),
+                             self._u32(1, 1, 1, 0.95), 6 * sc)
+        for dx in (-3, 0, 3):
+            draw.add_line(imgui.ImVec2(c.x + dx * sc, c.y - 8 * sc), imgui.ImVec2(c.x + dx * sc, c.y + 8 * sc),
+                          self._u32(0.2, 0.2, 0.25, 0.9), 1.2 * sc)
+        for text, right_side in ((left, False), (right, True)):
+            ts = imgui.calc_text_size(text)
+            tx = x + 12 * sc if right_side else x - ts.x - 12 * sc
+            ty = vp.y + vp.h - ts.y - 52 * sc
+            draw.add_rect_filled(imgui.ImVec2(tx - 6 * sc, ty - 3 * sc), imgui.ImVec2(tx + ts.x + 6 * sc, ty + ts.y + 3 * sc),
+                                 self._u32(0.06, 0.065, 0.08, 0.8), 5 * sc)
+            draw.add_text(imgui.ImVec2(tx, ty), self._u32(1, 1, 1, 0.95), text)
+        return frac
+
+    def _photos_section(self) -> None:
+        from imgui_bundle import imgui
+        from slangpy.ui import imgui_bundle as bridge
+        from trainer.frontend.viewer.exports import quality_color
+        from trainer.frontend.viewer.ui.studio import TEXT_DIM, _label
+        st, ws = self.st, self.ws
+        n_q = len(ws.photo_quality)
+        if not st._section("Photos", self._icon("IMAGES"), default_open=False,
+                           summary=f"{len(ws.inspect_hits)} here" if ws.inspect_hits else ""):
+            return
+        changed, on = imgui.checkbox("Inspect: click the model to list its photos", ws.inspect)
+        if changed and on != ws.inspect:
+            self._toggle_inspect()
+        if not ws.image_dir:
+            imgui.push_style_color(imgui.Col_.text.value, self._u32(*TEXT_DIM))
+            imgui.text_wrapped("Photos show once the dataset folder is loaded.")
+            imgui.pop_style_color()
+        if ws.inspect_hits:
+            imgui.text_disabled(f"{len(ws.inspect_hits)} photos see this spot (best first):")
+            avail = imgui.get_content_region_avail().x
+            thumb = 72 * st.scale
+            per_row = max(1, int(avail // (thumb + 6 * st.scale)))
+            for i, hit in enumerate(ws.inspect_hits[:12]):
+                if i % per_row:
+                    imgui.same_line()
+                got = self._photo_tex(hit.name, 256)
+                imgui.push_id(f"ph{i}")
+                if got is not None:
+                    tex, (pw, ph) = got
+                    aspect = pw / max(ph, 1)
+                    size = imgui.ImVec2(thumb, thumb / aspect) if aspect >= 1 else imgui.ImVec2(thumb * aspect, thumb)
+                    if imgui.image_button("##t", bridge.texture_ref(tex), size):
+                        ws.show_photo(hit)
+                    r0 = imgui.get_item_rect_min()
+                    r1 = imgui.get_item_rect_max()
+                    mx = r0.x + (r1.x - r0.x) * hit.u
+                    my = r0.y + (r1.y - r0.y) * hit.v
+                    dl = imgui.get_window_draw_list()
+                    dl.add_circle(imgui.ImVec2(mx, my), 4 * st.scale, self._u32(0.35, 0.85, 1.0, 1.0), 12, 2 * st.scale)
+                else:
+                    if imgui.button(hit.name[:10], imgui.ImVec2(thumb, thumb * 0.66)):
+                        ws.show_photo(hit)
+                if imgui.is_item_hovered():
+                    q = ws.photo_quality.get(hit.name)
+                    imgui.set_tooltip(f"{hit.name}\n{M.format_length(hit.distance * ws.scale(), ws.unit())} away"
+                                      + (f"\nquality {q:.1f} dB" if q is not None else "")
+                                      + "\nClick: look through this photo")
+                imgui.pop_id()
+        if ws.overlay is not None:
+            imgui.separator_text(f"Photo {ws.overlay.name}")
+            modes = {"swipe": "Swipe (drag the divider)", "blend": "Blend"}
+            imgui.set_next_item_width(-1)
+            if imgui.begin_combo("##ovmode", modes[ws.overlay_mode]):
+                for k, text in modes.items():
+                    if imgui.selectable(text, k == ws.overlay_mode)[0]:
+                        ws.overlay_mode = k
+                imgui.end_combo()
+            if ws.overlay_mode == "blend":
+                imgui.set_next_item_width(-1)
+                _, ws.overlay_opacity = imgui.slider_float("##ovop", ws.overlay_opacity, 0.0, 1.0, "photo %.2f")
+            if st._button(_label(self._icon("XMARK"), "Close photo")):
+                ws.overlay = None
+        imgui.separator_text("Model vs photos")
+        if st._button(_label(self._icon("GAUGE"), "Check model against every photo"),
+                      tooltip="Renders the model from each photo's camera and scores the match "
+                              "(PSNR). Low scores flag views with missing or blurry detail."):
+            self._request("quality_check")
+        if n_q:
+            vals = np.array(list(ws.photo_quality.values()))
+            lo, hi = float(np.percentile(vals, 5)), float(np.percentile(vals, 95))
+            imgui.text_disabled(f"{n_q} photos: median {np.median(vals):.1f} dB "
+                                f"(range {vals.min():.1f}-{vals.max():.1f}). Weakest:")
+            names = {h_.name: h_ for h_ in self._all_photo_hits()}
+            for name, db in sorted(ws.photo_quality.items(), key=lambda kv: kv[1])[:8]:
+                col = quality_color(db, lo, hi)
+                imgui.push_style_color(imgui.Col_.text.value, self._u32(*col, 1.0))
+                if imgui.selectable(f"{db:5.1f} dB  {name}##q{name}", False)[0] and name in names:
+                    ws.show_photo(names[name])
+                imgui.pop_style_color()
+            imgui.text_disabled("Cameras on the minimap are coloured by score.")
+
+    def _all_photo_hits(self):
+        from trainer.frontend.viewer.workspace import PhotoHit
+        out = []
+        for si, s in enumerate(self.ws.rig.sets):
+            for ci, (name, _cam) in enumerate(s.cameras):
+                out.append(PhotoHit(si, ci, name, 0.5, 0.5, 0.0, 0.0))
+        return out
+
+    def _products_section(self, view) -> None:
+        from imgui_bundle import imgui
+        from trainer.frontend.viewer.ui.studio import TEXT_DIM, _label
+        st, ws = self.st, self.ws
+        if not getattr(view, "has_result", False):
+            return
+        if not st._section("Export & compare", self._icon("FILE_EXPORT"), default_open=False):
+            return
+        o = ws.products
+        idle = not getattr(view, "training_live", False) and not getattr(view, "busy", False)
+        label_w = 92.0 * st.scale
+
+        def row(caption: str) -> None:
+            imgui.align_text_to_frame_padding()
+            imgui.text_unformatted(caption)
+            imgui.same_line(label_w)
+            imgui.set_next_item_width(-1)
+
+        imgui.separator_text("Orthophoto + elevation")
+        row("Size")
+        _, o.ortho_max_px = imgui.slider_int("##omax", o.ortho_max_px, 1000, 30000, "%d px longest side")
+        _, o.ortho_dem = imgui.checkbox("Elevation model (DEM, 32-bit heights)", o.ortho_dem)
+        imgui.push_style_color(imgui.Col_.text.value, self._u32(*TEXT_DIM))
+        imgui.text_wrapped("GeoTIFF + world file (.tfw) in the survey CRS; covers the clip box "
+                           "when it is on, else the whole model.")
+        imgui.pop_style_color()
+        if st._button(_label(self._icon("MAP"), "Export orthophoto..."), enabled=idle):
+            self._request("export_ortho")
+
+        imgui.separator_text("Tour video")
+        sizes = ((1280, 720), (1920, 1080), (2560, 1440), (3840, 2160))
+        row("Resolution")
+        if imgui.begin_combo("##vsize", f"{o.video_size[0]} x {o.video_size[1]}"):
+            for sz in sizes:
+                if imgui.selectable(f"{sz[0]} x {sz[1]}", sz == tuple(o.video_size))[0]:
+                    o.video_size = sz
+            imgui.end_combo()
+        row("Fly")
+        _, o.video_fly_s = imgui.slider_float("##vfly", o.video_fly_s, 0.5, 15.0, "%.1f s per view")
+        row("Hold")
+        _, o.video_hold_s = imgui.slider_float("##vhold", o.video_hold_s, 0.0, 5.0, "%.1f s")
+        row("Frame rate")
+        _, fps = imgui.slider_int("##vfps", int(o.video_fps), 15, 60, "%d fps")
+        o.video_fps = float(fps)
+        enough = len(ws.views) >= 2
+        if st._button(_label(self._icon("FILM"), "Record video..." if enough
+                             else "Save 2+ views (B) to record"), enabled=idle and enough):
+            self._request("export_video")
+
+        imgui.separator_text("Before / after")
+        if ws.compare_split >= 0:
+            imgui.text_disabled(f"Left of the divider: {ws.compare_label}")
+            if st._button(_label(self._icon("XMARK"), "Stop comparing")):
+                self._request("compare_close")
+        else:
+            st._buttons_row([
+                (_label(self._icon("CODE_COMPARE"), "Other model..."), idle,
+                 lambda: self._request("compare_open")),
+                (_label(self._icon("CLOCK_ROTATE_LEFT"), "Before refining"), idle,
+                 lambda: self._request("compare_before_refine")),
+            ])
+
+        imgui.separator_text("Big models")
+        row("While moving")
+        _, ws.lod_moving = imgui.slider_float("##lodm", ws.lod_moving, 0.05, 1.0, "draw %.2f of the splats")
+        row("At rest")
+        _, ws.lod_static = imgui.slider_float("##lods", ws.lod_static, 0.05, 1.0, "draw %.2f")
+        imgui.push_style_color(imgui.Col_.text.value, self._u32(*TEXT_DIM))
+        imgui.text_wrapped("Splats are ordered most-visible first, so the view stays fluid on "
+                           "models over 2M splats; the full model draws when you stop.")
+        imgui.pop_style_color()
+
     def _measure_section(self) -> None:
         from imgui_bundle import imgui
         from trainer.frontend.viewer.ui.studio import _label
@@ -927,7 +1248,7 @@ class SceneToolsUI:
             m = ms.items[ms.selected]
             imgui.separator_text(f"#{m.ident} {M.LABELS[m.kind]}")
             imgui.set_next_item_width(-1)
-            changed, text = imgui.input_text_with_hint("##mlabel", "Label / note", m.label)
+            changed, text = imgui.input_text_with_hint("##mlabel", "Label", m.label)
             if changed:
                 m.label = text
                 ms.revision += 1
@@ -935,18 +1256,34 @@ class SceneToolsUI:
             rows = []
             names = {"length": "Length", "horizontal": "Horizontal", "vertical": "Height diff.",
                      "slope_deg": "Slope", "rise": "Net rise", "perimeter": "Perimeter",
-                     "area": "Surface area", "plan_area": "Plan area"}
+                     "area": "Surface area", "plan_area": "Plan area", "fill": "Fill (above)",
+                     "cut": "Cut (below)", "net": "Net volume", "base_height": "Base height",
+                     "relief": "Relief", "width": "Slab width"}
             for key, v in k.items():
                 if key == "slope_deg":
                     rows.append((names[key], f"{v:.2f}°  ({math.tan(math.radians(v)) * 100:.1f}%)"))
                 elif key in ("area", "plan_area"):
                     rows.append((names[key], M.format_area(v, unit)))
+                elif key in ("fill", "cut", "net"):
+                    rows.append((names[key], M.format_volume(v, unit)))
                 else:
                     rows.append((names.get(key, key), M.format_length(v, unit)))
             if m.kind == M.POINT or len(m.points) <= 2:
                 for j, p in enumerate(m.points):
                     rows.append((f"Point {j + 1}", geo.format_world(ws.georef, p)))
             st._kv_table("mvals", rows)
+            self._surface_controls(m, scale, unit)
+            imgui.set_next_item_width(-1)
+            changed, note = imgui.input_text_multiline(
+                "##mnote", m.note, imgui.ImVec2(-1, 54 * st.scale))
+            if changed:
+                m.note = note
+                ms.revision += 1
+            if not m.note and not imgui.is_item_active():
+                pmin = imgui.get_item_rect_min()
+                imgui.get_window_draw_list().add_text(
+                    imgui.ImVec2(pmin.x + 6 * st.scale, pmin.y + 4 * st.scale),
+                    self._u32(1, 1, 1, 0.35), "Notes (saved and exported with it)")
             changed, vis = imgui.checkbox("Visible", m.visible)
             if changed:
                 m.visible = vis
@@ -973,6 +1310,49 @@ class SceneToolsUI:
         ])
         if ms.calibrated and st._button("Reset scale calibration"):
             ms.reset_calibration()
+
+    def _surface_controls(self, m, scale: float, unit: str) -> None:
+        """Volume base choice; section slab width and its profile plot."""
+        from imgui_bundle import imgui, implot
+        from trainer.frontend.viewer.ui.studio import ACCENT, _hex, _rgba
+        st, ws = self.st, self.ws
+        if m.kind == M.VOLUME:
+            modes = {"plane": "Base: plane through the outline", "lowest": "Base: lowest outline point"}
+            cur = m.extra.get("mode", "plane")
+            imgui.set_next_item_width(-1)
+            if imgui.begin_combo("##vbase", modes[cur]):
+                for key, text in modes.items():
+                    if imgui.selectable(text, key == cur)[0] and key != cur:
+                        m.extra = {"mode": key}
+                        ws.compute_surface(m)
+                imgui.end_combo()
+            if "cells" in m.extra:
+                imgui.text_disabled(f"{m.extra['cells']:,} cells of {M.format_length(m.extra['cell'] * scale, unit)}")
+        elif m.kind == M.SECTION:
+            width = float(m.extra.get("width", 0.0) or 0.0)
+            imgui.set_next_item_width(-1)
+            changed, v = imgui.slider_float("##swidth", width * scale, 0.0, max(width * scale * 4, 1e-3),
+                                            f"slab width %.3f {unit}")
+            if changed and v > 0:
+                m.extra = {"width_set": float(v) / max(scale, 1e-12)}
+                ws.compute_surface(m)
+            s_, h_ = m.extra.get("_s"), m.extra.get("_h")
+            if s_ and h_:
+                xs = np.asarray(s_, dtype=np.float64) * scale
+                ys = np.asarray(h_, dtype=np.float64) * scale
+                if ws.georef.georeferenced:
+                    ys = ys + float(ws.georef.origin[2])
+                P, A = implot.Flags_, implot.AxisFlags_
+                implot.push_style_color(implot.Col_.plot_bg.value, _rgba(*_hex(0x1A1C21)))
+                if implot.begin_plot("##profile", imgui.ImVec2(-1, 140 * st.scale),
+                                     P.no_legend.value | P.no_menus.value | P.no_box_select.value):
+                    implot.setup_axes(f"distance ({unit})", f"height ({unit})",
+                                      A.auto_fit.value, A.auto_fit.value)
+                    implot.plot_shaded("##pf", xs, ys, float(ys.min()),
+                                       implot.Spec(fill_color=_rgba(*ACCENT[:3], 0.2)))
+                    implot.plot_line("##pl", xs, ys, implot.Spec(line_color=_rgba(*ACCENT), line_weight=2.0))
+                    implot.end_plot()
+                implot.pop_style_color()
 
     def _views_section(self) -> None:
         from imgui_bundle import imgui

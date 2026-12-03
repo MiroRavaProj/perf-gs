@@ -18,12 +18,71 @@ import numpy as np
 from trainer.frontend.geo import LOCAL, Georef, format_world, is_projected
 from trainer.frontend.project import Project, SavedView
 from trainer.frontend.refine import RefineOptions
+from trainer.frontend.viewer import measure as M
 from trainer.frontend.viewer.measure import MeasureSet, pick_surface
 from trainer.frontend.viewer.tools import ClipBox, ClipGizmo, FlyTo, Handle, view_matrix
 
 #: Splat centres kept for picking: enough for cm-level hits, cheap enough per click.
 PICK_BUDGET = 2_000_000
 HOVER_INTERVAL_S = 0.12
+
+
+@dataclass(frozen=True)
+class PhotoHit:
+    """A dataset photo that sees a picked point: where in the photo, how well, how far."""
+
+    set_index: int
+    index: int
+    name: str
+    u: float          # 0..1 across the photo
+    v: float          # 0..1 down the photo
+    distance: float
+    score: float
+
+
+def photos_seeing(sets, point, *, limit: int = 24) -> list[PhotoHit]:
+    """The photos whose frustum contains ``point``, best first (near the image centre, near
+    the camera). Occlusion is not tested: a photo behind a wall still lists the point."""
+    p = np.append(np.asarray(point, dtype=np.float64), 1.0)
+    hits = []
+    for si, cam_set in enumerate(sets):
+        for ci, (name, cam) in enumerate(cam_set.cameras):
+            v = np.asarray(cam.view_matrix, dtype=np.float64) @ p
+            if v[2] <= 1e-6:
+                continue
+            c = np.asarray(cam.proj_matrix, dtype=np.float64) @ v
+            if abs(c[3]) < 1e-12:
+                continue
+            x, y = c[0] / c[3], c[1] / c[3]
+            if abs(x) > 1.0 or abs(y) > 1.0:
+                continue
+            centrality = 1.0 - 0.5 * (x * x + y * y)
+            dist = float(np.linalg.norm(v[:3]))
+            hits.append(PhotoHit(si, ci, name, (x + 1) * 0.5, (y + 1) * 0.5, dist,
+                                 centrality / (1.0 + dist)))
+    hits.sort(key=lambda h: -h.score)
+    seen, out = set(), []
+    for h in hits:                       # the same photo can sit in the train and eval sets
+        if h.name in seen:
+            continue
+        seen.add(h.name)
+        out.append(h)
+    return out[:limit]
+
+
+@dataclass
+class ProductOptions:
+    """Settings of the rendered products (orthophoto, video, quality check)."""
+
+    ortho_gsd: float = 0.0           # scene units per pixel; 0 = from ortho_max_px
+    ortho_max_px: int = 8000         # longest side when the GSD is automatic
+    ortho_dem: bool = True
+    dem_factor: float = 4.0          # DEM cell = this x the orthophoto GSD
+    video_size: tuple[int, int] = (1920, 1080)
+    video_fps: float = 30.0
+    video_fly_s: float = 3.0
+    video_hold_s: float = 1.0
+    quality_px: int = 480
 
 
 @dataclass
@@ -60,6 +119,22 @@ class Workspace:
         self.gizmo = ClipGizmo(self.clip)
         self.clip_edit = True            # show the box's handles in the view and on the map
         self.refine = RefineOptions()    # the "Refine details" pass the panel queues
+        # Photo inspector: click the model, see the photos that saw that spot.
+        self.inspect = False
+        self.inspect_point: np.ndarray | None = None
+        self.inspect_hits: list[PhotoHit] = []
+        self.image_dir = ""              # the dataset's photo folder (set by the hub)
+        self.overlay: PhotoHit | None = None    # photo drawn over the matching render
+        self.overlay_opacity = 0.5
+        self.overlay_split = 0.5         # swipe: photo left of this fraction, render right
+        self.overlay_mode = "swipe"      # "swipe" or "blend"
+        self.photo_quality: dict[str, float] = {}   # image name -> PSNR dB (quality check)
+        self.compare_split = -1.0        # before/after divider (0..1 of the view; < 0 off)
+        self.products = ProductOptions()
+        self.compare_label = ""
+        # Level of detail (models sorted by importance): fraction drawn while moving / at rest.
+        self.lod_moving = 0.35
+        self.lod_static = 1.0
         self.map = MapState()
         self.fly: FlyTo | None = None
         self.tour: int = -1             # index of the saved view the tour is heading to
@@ -163,7 +238,19 @@ class Workspace:
     # ---- measuring -------------------------------------------------------------------------
 
     def click(self, px: float, py: float, viewport) -> bool:
-        """A left click with a measuring tool: add the picked point. False if nothing was hit."""
+        """A left click with a measuring tool (add the picked point) or the photo inspector
+        (list the photos of the picked spot). False if nothing was hit."""
+        if not self.measures.tool and self.inspect:
+            p = self.pick(px, py, viewport)
+            if p is None:
+                self._notify("No surface under the cursor")
+                return False
+            self.inspect_point = p
+            self.inspect_hits = photos_seeing(self.rig.sets, p)
+            self.revision += 1
+            if not self.inspect_hits:
+                self._notify("No photo sees this spot")
+            return True
         if not self.measures.tool:
             return False
         p = self.pick(px, py, viewport)
@@ -274,8 +361,44 @@ class Workspace:
         self.tour = -1
         self.fly = None
 
+    def show_photo(self, hit: PhotoHit) -> None:
+        """Look through ``hit``'s camera and lay its photo over the render (compare them)."""
+        self.rig.set_index = hit.set_index
+        self.rig.snap_to(hit.index)
+        self.overlay = hit
+        self.revision += 1
+
+    def photo_path(self, name: str):
+        from pathlib import Path
+        if not self.image_dir:
+            return None
+        path = Path(self.image_dir) / name
+        return path if path.is_file() else None
+
+    def update_surfaces(self) -> None:
+        """Compute volumes / sections whose numbers are missing (finished, or loaded)."""
+        for m in self.measures.items:
+            if m.kind in M.SURFACE_KINDS and not m.extra.get("_done"):
+                self.compute_surface(m)
+
+    def compute_surface(self, m) -> None:
+        pts = self.points()
+        up = self.vertical()
+        keep = {k: m.extra[k] for k in ("mode", "width_set") if k in m.extra}
+        if m.kind == M.VOLUME:
+            res = M.surface_volume(pts, m.array(), up, base=keep.get("mode", "plane"))
+        else:
+            res = M.section_profile(pts, m.points[0], m.points[1], up,
+                                    width=keep.get("width_set"))
+        m.extra = {**res, **keep, "_done": True}
+        self.measures._touch()
+
     def update(self, dt: float) -> bool:
         """Advance a running fly-to (and tour); True if the camera moved."""
+        if self.measures.items:
+            self.update_surfaces()
+        if self.overlay is not None and getattr(self.rig, "index", -1) < 0:
+            self.overlay = None              # navigated away from the photo's viewpoint
         if self.fly is None and self.tour >= 0:
             self._tour_wait += dt
             if self._tour_wait >= self.tour_hold_s:
@@ -357,6 +480,8 @@ class Workspace:
         self.georef = Georef()
         self.fly = None
         self.hover = None
+        self.inspect_point, self.inspect_hits, self.overlay = None, [], None
+        self.photo_quality = {}
         self.model_path = ""
         self._points = None
         self._points_dirty = True

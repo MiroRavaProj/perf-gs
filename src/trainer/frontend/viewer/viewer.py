@@ -208,12 +208,17 @@ class _Presenter:
         return self.texture
 
     def record(self, encoder: spy.CommandEncoder, *, source: spy.Texture, src_size: tuple[int, int],
-               viewport: Rect, has_scene: bool, background: int) -> spy.Texture:
+               viewport: Rect, has_scene: bool, background: int,
+               compare: spy.Texture | None = None, compare_size: tuple[int, int] = (1, 1),
+               compare_split: float = -1.0) -> spy.Texture:
         w, h = self._size
         top, bottom, vignette = studio.background_colors(background)
         self._kernel.dispatch(
             thread_count=[w, h, 1], command_encoder=encoder,
             output_image=source, present_image=self.texture,
+            compare_image=compare if compare is not None else source,
+            compare_split=float(compare_split if compare is not None else -1.0),
+            compare_size=spy.uint2(max(1, compare_size[0]), max(1, compare_size[1])),
             dst_size=spy.uint2(w, h),
             viewport=spy.int4(int(round(viewport.x)), int(round(viewport.y)),
                               max(1, int(round(viewport.w))), max(1, int(round(viewport.h)))),
@@ -228,6 +233,28 @@ class _Presenter:
 #: their ping-pong copies and the per-bucket raster checkpoints).
 MAX_VIEWER_SORT_PAIRS = 150_000_000
 PAIR_BYTES = 88
+
+
+#: Below this the whole model always draws; above it the camera moves on a coarse version.
+LOD_MIN_SPLATS = 2_000_000
+
+
+def lod_order(data: dict) -> dict:
+    """``data`` with its splats sorted most visible first (opacity x projected footprint), so
+    any prefix of the buffer is a sensible coarse model (the viewer's level of detail)."""
+    means = np.asarray(data["means"])
+    n = len(means)
+    if n < 2:
+        return data
+    op = np.asarray(data["opacities"], dtype=np.float64).reshape(-1)
+    ls = np.sort(np.asarray(data["log_scales"], dtype=np.float64).reshape(n, 3), axis=1)
+    importance = op * np.exp(ls[:, 1] + ls[:, 2])          # the two largest axes
+    order = np.argsort(-importance, kind="stable")
+    out = dict(data)
+    for key, value in data.items():
+        if isinstance(value, np.ndarray) and value.ndim >= 1 and len(value) == n:
+            out[key] = value[order]
+    return out
 
 
 def _model_changed(viewer) -> None:
@@ -306,6 +333,13 @@ class Viewer:
 
         self._has_data = False
         self._pair_warned = False
+        # Before/after comparison: a second model in its own render pipeline.
+        self._compare: TrainingPipeline | None = None
+        self._compare_data: dict | None = None
+        self.compare_label = ""
+        # Level of detail: splats sorted most-important first, so drawing the first N is a
+        # coarse version of the model (used while the camera moves on big models).
+        self._lod_ready = False         # fractions: Workspace.lod_moving / lod_static
 
     def _build_view_pipeline(self, max_splats: int, sh_degree: int,
                              mip_enabled: bool, mip_kernel_size: float,
@@ -474,8 +508,124 @@ class Viewer:
         self._pipeline.set_extinction_hardness(train_pipeline.extinction_hardness)
         self._has_data = count > 0
         self._splat_count = count
+        self._lod_ready = False         # training order, not importance order
         _model_changed(self)
         self.invalidate_scene()
+
+    # ---- level of detail, comparison and offscreen renders ---------------------------------
+
+    def _lod_count(self, moving: bool) -> int | None:
+        """The splat count to draw this frame, or None for all of them."""
+        n = int(getattr(self, "_splat_count", 0) or 0)
+        if not self._lod_ready or n <= 0:
+            return None
+        ws = self.workspace
+        frac = ws.lod_static
+        if moving and n > LOD_MIN_SPLATS:
+            frac *= ws.lod_moving
+        if frac >= 0.999:
+            return None
+        return max(1, min(n, int(n * frac)))
+
+    def read_model(self) -> dict | None:
+        """The displayed model as a load_ply-style dict (for LOD reordering)."""
+        if not self._has_data:
+            return None
+        with self._render_lock, self.runtime.queue_scope():
+            pipe = self._pipeline
+            g = pipe.primitives.read()
+            n = len(g)
+            rest = (pipe.primitives.read_features_rest(n) if pipe.buffers.sh_enabled else None)
+            f3d = (pipe.buffers.primitive.filter_3d.to_numpy().view(np.float32)[:n].copy()
+                   if pipe.raster_config.mip_enabled else None)
+        from trainer.data.ply import gaussians_to_snapshot
+        data = gaussians_to_snapshot(g, rest)
+        data["filter_3d"] = f3d
+        if f3d is not None:
+            data["mip_kernel_size"] = float(pipe.raster_config.kernel_size)
+        data["active_sh_degree"] = int(pipe.active_sh_degree)
+        data["natural_vignetting"] = float(pipe.rasterizer.natural_vignetting)
+        return data
+
+    def optimize_lod(self) -> bool:
+        """Reorder the displayed model for level of detail (after training finished)."""
+        if (self._lod_ready or not self._has_data
+                or int(getattr(self, "_splat_count", 0) or 0) <= LOD_MIN_SPLATS):
+            return False      # small models always draw in full: no need to reorder
+        data = self.read_model()
+        if data is None:
+            return False
+        self.show_model(data)
+        return True
+
+    def load_compare(self, data: dict, label: str) -> int:
+        """Load a second model to compare against the displayed one (left of the divider)."""
+        with self._render_lock:
+            with self.runtime.queue_scope():
+                self.runtime.wait_for_idle()
+            self._compare = None
+            self._compare = self._compare_pipeline(data)
+            self._compare_data = data
+            self.compare_label = label
+        self.workspace.compare_label = label
+        self.workspace.compare_split = 0.5
+        self.invalidate_scene()
+        return int(len(data["means"]))
+
+    def _compare_pipeline(self, data: dict) -> TrainingPipeline:
+        """A render-only pipeline holding ``data`` at the viewer's current frame size."""
+        rest = data.get("features_rest")
+        degree = (int(round(math.sqrt(rest.shape[1] / 3 + 1))) - 1) if rest is not None else 0
+        count = int(len(data["means"]))
+        mip = "mip_kernel_size" in data and data.get("filter_3d") is not None
+        pipe = TrainingPipeline(
+            device=self.device, width=self.width, height=self.height, max_splats=max(count, 1),
+            max_sort_pairs=self._pipeline.max_sort_pairs, gpu_lock=self.gpu_lock,
+            viewer_only=True, appearance_config=AppearanceConfig(sh_degree=degree),
+            raster_config=RasterConfig(mip_enabled=mip,
+                                       kernel_size=float(data.get("mip_kernel_size", 0.3))),
+            slang_session=self._slang_session)
+        with self.runtime.queue_scope():
+            pipe.load_snapshot(
+                means=np.asarray(data["means"], dtype=np.float32),
+                log_scales=data["log_scales"], rot_quats=data["rot_quats"],
+                opacities=data["opacities"], color_logits=data["color_logits"],
+                features_rest=rest, filter_3d=data.get("filter_3d") if mip else None,
+                natural_vignetting=float(data.get("natural_vignetting", 0.0) or 0.0),
+                active_sh_degree=int(data.get("active_sh_degree", degree)),
+                opacity_logits=data.get("opacity_logits"))
+        pipe.set_extinction_hardness(1.0)
+        return pipe
+
+    def clear_compare(self) -> None:
+        with self._render_lock:
+            with self.runtime.queue_scope():
+                self.runtime.wait_for_idle()
+            self._compare = None
+            self._compare_data = None
+            self.compare_label = ""
+        self.workspace.compare_split = -1.0
+        self.invalidate_scene()
+
+    def render_image(self, camera, width: int, height: int, *,
+                     alpha: bool = False) -> np.ndarray | None:
+        """Render ``camera`` offscreen at width x height: an (h, w, 3) float RGB image over
+        black, or (h, w, 4) premultiplied RGBA with ``alpha`` (None without a model).
+        Holds the render lock; the window redraws after."""
+        if not self._has_data:
+            return None
+        with self._render_lock:
+            if width > self.width or height > self.height:
+                self._grow_frame(max(width, self.width), max(height, self.height))
+            ws = self.workspace
+            with self.runtime.queue_scope():
+                self._pipeline.rasterizer.set_frame_size(int(width), int(height))
+                self._pipeline.rasterizer.clip_box = ws.clip.raster(ws.vertical())
+                self._pipeline.rasterize(camera)
+                self.runtime.wait_for_idle()
+                img = self._pipeline.read_output_image()[:height, :width, :4 if alpha else 3].copy()
+        self.invalidate_scene()
+        return np.clip(img, 0.0, 1.0)
 
     def preview_points(self, initial_points: dict) -> int:
         means = np.asarray(initial_points["means"], dtype=np.float32)
@@ -499,6 +649,7 @@ class Viewer:
             self._pipeline.set_extinction_hardness(1.0)
             self._has_data = count > 0
             self._splat_count = count
+            self._lod_ready = True
         rig = getattr(self, "_rig", None)
         if rig is not None and count:
             try:
@@ -512,7 +663,9 @@ class Viewer:
     def show_model(self, data: dict) -> int:
         """Display a trained model read by :func:`trainer.data.ply.load_ply` (a reopened project).
 
-        Rebuilds the render pipeline when the model's SH degree differs from the current one."""
+        Rebuilds the render pipeline when the model's SH degree differs from the current one.
+        The splats are stored most-important first (level of detail, :meth:`_lod_count`)."""
+        data = lod_order(data)
         means = np.asarray(data["means"], dtype=np.float32)
         count = int(len(means))
         rest = data.get("features_rest")
@@ -545,6 +698,7 @@ class Viewer:
             self._pipeline.set_extinction_hardness(1.0)
             self._has_data = count > 0
             self._splat_count = count
+            self._lod_ready = True
         try:
             self._rig.set_scene_points(means)
         except Exception as error:  # noqa: BLE001
@@ -1073,7 +1227,7 @@ class Viewer:
                 if mouse["captured"] and event.button == mouse["button"]:
                     mouse.update(captured=False, mode=NAV_NONE, button=None)
                 mouse["press"] = None
-                if clicked and ui is not None and measures.tool:
+                if clicked and ui is not None and (measures.tool or self.workspace.inspect):
                     if event.button == spy.MouseButton.left and not ctrl:
                         try:
                             self.workspace.click(x, y, viewport)
@@ -1187,9 +1341,25 @@ class Viewer:
                     if pool is not None:
                         enc.write_timestamp(pool, 0)
                     ws = self.workspace
-                    self._pipeline.rasterizer.clip_box = ws.clip.raster(ws.vertical())
+                    clip_box = ws.clip.raster(ws.vertical())
+                    self._pipeline.rasterizer.clip_box = clip_box
+                    lod = self._lod_count(moving)
+                    counter = self._pipeline.buffers.primitive.active_count.storage
+                    if lod is not None:
+                        enc.upload_buffer_data(counter, 0, np.array([lod], dtype=np.uint32))
                     with self._pipeline.commands.attached(batch):
                         self._pipeline.rasterize(camera)
+                    if lod is not None:
+                        enc.upload_buffer_data(counter, 0, np.array([self._splat_count],
+                                                                    dtype=np.uint32))
+                    if (self._compare is not None and ws.compare_split >= 0.0
+                            and (rw > self._compare.width or rh > self._compare.height)):
+                        self._compare = self._compare_pipeline(self._compare_data)
+                    if self._compare is not None and ws.compare_split >= 0.0:
+                        self._compare.rasterizer.set_frame_size(rw, rh)
+                        self._compare.rasterizer.clip_box = clip_box
+                        with self._compare.commands.attached(batch):
+                            self._compare.rasterize(camera)
                     if pool is not None:
                         enc.write_timestamp(pool, 1)
                     self._scene_dirty.clear()
@@ -1198,10 +1368,14 @@ class Viewer:
                     self._camera_signature = self._camera_state(viewport)
                     rendered = True
                 presenter.ensure(w, h)
+                comparing = self._compare is not None and self.workspace.compare_split >= 0.0
                 present = presenter.record(
                     enc, source=self._pipeline.buffers.raster.output_image,
                     src_size=self._scene_size, viewport=viewport, has_scene=self._has_data,
-                    background=self.view_settings.background)
+                    background=self.view_settings.background,
+                    compare=self._compare.buffers.raster.output_image if comparing else None,
+                    compare_size=self._scene_size,
+                    compare_split=self.workspace.compare_split if comparing else -1.0)
                 enc.blit(surface_tex, present)
                 if ui is not None:
                     ui.render(surface_tex, enc)

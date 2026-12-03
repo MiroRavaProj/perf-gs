@@ -112,6 +112,8 @@ class TrainingHub:
         from trainer.frontend.project_hub import ProjectController
         self.projects = ProjectController(self)
         self._refine_pending: _RefineRun | None = None
+        from trainer.frontend.products_hub import ProductsController
+        self.products = ProductsController(self)
 
     def _colmap_key(self, scene_dir, dataset):
         args = self.app.args
@@ -236,6 +238,18 @@ class TrainingHub:
                 self.projects.ask_open(Path(command.split(":", 1)[1]))
             elif command == "export_measurements":
                 self.projects.export_measurements()
+            elif command == "export_ortho":
+                self.products.export_ortho()
+            elif command == "export_video":
+                self.products.export_video()
+            elif command == "quality_check":
+                self.products.quality_check()
+            elif command == "compare_open":
+                self.products.compare_open()
+            elif command == "compare_before_refine":
+                self.products.compare_before_refine()
+            elif command == "compare_close":
+                self.products.compare_close()
             elif command == "install_tools":
                 self._hub_setup_tools(tools)
             elif command == "reconstruct":
@@ -405,6 +419,8 @@ class TrainingHub:
         self.projects.trained()
         if refine is not None:
             state.log(f"[refine] done; the model before refinement is kept at {refine.backup}")
+            self.products.last_refine_backup = refine.backup
+        self.products.optimize_lod()
         # The pipeline stays alive: Export writes it and the viewer keeps showing it.
         stopped = self.app.viewer.stop_requested()
         auto_export = self.app.paths.root / "output.ply"

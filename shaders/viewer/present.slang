@@ -24,6 +24,7 @@ float4 loadClamped(Texture2D<float4> image, int2 p, int2 size)
 void presentViewport(
     uint3 dtid: SV_DispatchThreadID,
     Texture2D<float4> output_image,
+    Texture2D<float4> compare_image, // before/after: shown left of ``compare_split``
     RWTexture2D<float4> present_image,
     uniform uint2 dst_size,
     uniform int4 viewport,          // x, y, w, h in window pixels
@@ -32,7 +33,9 @@ void presentViewport(
     uniform float3 bg_top,
     uniform float3 bg_bottom,
     uniform float3 chrome,          // window area outside the viewport (behind the panels)
-    uniform float vignette)
+    uniform float vignette,
+    uniform float compare_split,    // 0..1 of the viewport width; < 0 = no comparison
+    uniform uint2 compare_size)
 {
     uint2 p = dtid.xy;
     if (p.x >= dst_size.x || p.y >= dst_size.y) return;
@@ -53,17 +56,32 @@ void presentViewport(
     }
 
     // Bilinear resample of the valid sub-rect (identity when src_size == viewport size).
-    int2 size = int2(src_size);
+    bool other = compare_split >= 0.0 && uv.x < compare_split;
+    int2 size = other ? int2(compare_size) : int2(src_size);
     float2 s = uv * float2(size) - 0.5;
     int2 i0 = int2(floor(s));
     float2 f = s - float2(i0);
-    float4 c00 = loadClamped(output_image, i0, size);
-    float4 c10 = loadClamped(output_image, i0 + int2(1, 0), size);
-    float4 c01 = loadClamped(output_image, i0 + int2(0, 1), size);
-    float4 c11 = loadClamped(output_image, i0 + int2(1, 1), size);
-    float4 c = lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);
+    float4 c;
+    if (other)
+    {
+        float4 c00 = loadClamped(compare_image, i0, size);
+        float4 c10 = loadClamped(compare_image, i0 + int2(1, 0), size);
+        float4 c01 = loadClamped(compare_image, i0 + int2(0, 1), size);
+        float4 c11 = loadClamped(compare_image, i0 + int2(1, 1), size);
+        c = lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);
+    }
+    else
+    {
+        float4 c00 = loadClamped(output_image, i0, size);
+        float4 c10 = loadClamped(output_image, i0 + int2(1, 0), size);
+        float4 c01 = loadClamped(output_image, i0 + int2(0, 1), size);
+        float4 c11 = loadClamped(output_image, i0 + int2(1, 1), size);
+        c = lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);
+    }
 
     // Colour is premultiplied by coverage (front-to-back blend), alpha = 1 - transmittance.
     float3 rgb = saturate(c.rgb + (1.0 - saturate(c.a)) * bg);
+    if (compare_split >= 0.0 && abs(float(local.x) - compare_split * float(viewport.z)) < 1.0)
+        rgb = float3(1.0, 1.0, 1.0);   // the divider
     present_image[p] = float4(rgb, 1.0);
 }

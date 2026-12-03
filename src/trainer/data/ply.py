@@ -161,3 +161,18 @@ def write_gaussian_ply(gaussians: np.ndarray, path: str | Path,
     elif strength:
         comments.append(_STRENGTH_COMMENT + repr(strength))
     PlyData([elem], text=False, comments=comments).write(str(path))
+
+
+def gaussians_to_snapshot(gaussians: np.ndarray, features_rest: np.ndarray | None = None) -> dict:
+    """GPU primitive records (``PrimitiveIO.read``) as a :func:`load_ply`-style dict."""
+    logits = np.asarray(gaussians["opacity"], dtype=np.float32)
+    return {
+        "means": np.ascontiguousarray(gaussians["mean"], dtype=np.float32),
+        "log_scales": np.ascontiguousarray(gaussians["log_scale"], dtype=np.float32),
+        "rot_quats": np.ascontiguousarray(gaussians["rot_quat"], dtype=np.float32),
+        "opacities": (1.0 / (1.0 + np.exp(-logits))).astype(np.float32),
+        "opacity_logits": logits,
+        "color_logits": np.ascontiguousarray(gaussians["sh0"], dtype=np.float32),
+        "features_rest": (np.ascontiguousarray(features_rest, dtype=np.float32)
+                          if features_rest is not None and np.size(features_rest) else None),
+    }

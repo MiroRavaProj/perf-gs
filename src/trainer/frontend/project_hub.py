@@ -125,6 +125,7 @@ class ProjectController:
             return
         origin = tuple(getattr(dataset, "origin", (0.0, 0.0, 0.0)))
         ws.set_georef(origin, guess_crs(origin) if ws.georef.crs == "local" else ws.georef.crs)
+        ws.image_dir = str(getattr(dataset, "image_dir", "") or "")
 
     def cleared(self) -> None:
         self.path = None

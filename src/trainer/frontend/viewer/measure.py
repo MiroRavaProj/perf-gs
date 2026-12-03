@@ -27,12 +27,18 @@ DISTANCE = "distance"
 POLYLINE = "polyline"
 AREA = "area"
 HEIGHT = "height"
-KINDS = (POINT, DISTANCE, POLYLINE, AREA, HEIGHT)
+VOLUME = "volume"
+SECTION = "section"
+KINDS = (POINT, DISTANCE, POLYLINE, AREA, HEIGHT, VOLUME, SECTION)
 LABELS = {POINT: "Point / note", DISTANCE: "Distance", POLYLINE: "Polyline",
-          AREA: "Area", HEIGHT: "Height difference"}
+          AREA: "Area", HEIGHT: "Height difference", VOLUME: "Volume (cut / fill)",
+          SECTION: "Cross-section"}
 #: Points that complete a measurement by themselves (None = finished by the user).
-FIXED_POINTS = {POINT: 1, DISTANCE: 2, HEIGHT: 2, POLYLINE: None, AREA: None}
-MIN_POINTS = {POINT: 1, DISTANCE: 2, HEIGHT: 2, POLYLINE: 2, AREA: 3}
+FIXED_POINTS = {POINT: 1, DISTANCE: 2, HEIGHT: 2, POLYLINE: None, AREA: None, VOLUME: None,
+                SECTION: 2}
+MIN_POINTS = {POINT: 1, DISTANCE: 2, HEIGHT: 2, POLYLINE: 2, AREA: 3, VOLUME: 3, SECTION: 2}
+#: Kinds whose numbers need the model's surface (computed when finished, kept in ``extra``).
+SURFACE_KINDS = (VOLUME, SECTION)
 
 #: Distinct, readable colours (RGB 0..1) cycled per measurement.
 PALETTE = ((1.00, 0.76, 0.18), (0.35, 0.80, 1.00), (0.55, 0.95, 0.45), (1.00, 0.45, 0.55),
@@ -46,6 +52,8 @@ class Measurement:
     label: str = ""
     ident: int = 0
     visible: bool = True
+    note: str = ""                       # free text (annotations), exported with the shape
+    extra: dict = field(default_factory=dict)   # surface results (volume, section), scene units
 
     @property
     def complete(self) -> bool:
@@ -60,8 +68,13 @@ class Measurement:
         return np.asarray(self.points, dtype=np.float64).reshape(-1, 3)
 
     def to_json(self) -> dict:
-        return {"kind": self.kind, "label": self.label, "id": self.ident,
-                "visible": self.visible, "points": [list(map(float, p)) for p in self.points]}
+        out = {"kind": self.kind, "label": self.label, "id": self.ident,
+               "visible": self.visible, "points": [list(map(float, p)) for p in self.points]}
+        if self.note:
+            out["note"] = self.note
+        if self.extra:
+            out["extra"] = {k: v for k, v in self.extra.items() if not k.startswith("_")}
+        return out
 
     @classmethod
     def from_json(cls, data: dict) -> Measurement:
@@ -70,7 +83,8 @@ class Measurement:
             raise ValueError(f"unknown measurement kind {kind!r}")
         pts = [tuple(float(c) for c in p[:3]) for p in data.get("points", [])]
         return cls(kind=kind, points=pts, label=str(data.get("label", "")),
-                   ident=int(data.get("id", 0)), visible=bool(data.get("visible", True)))
+                   ident=int(data.get("id", 0)), visible=bool(data.get("visible", True)),
+                   note=str(data.get("note", "")), extra=dict(data.get("extra", {}) or {}))
 
 
 # ---- geometry --------------------------------------------------------------------------------
@@ -137,6 +151,18 @@ def metrics(m: Measurement, up, scale: float = 1.0) -> dict[str, float]:
         if len(pts) >= 3:
             out.update(area=polygon_area_3d(pts) * scale ** 2,
                        plan_area=plan_area(pts, up) * scale ** 2)
+    elif m.kind == VOLUME and len(pts) >= 3:
+        out.update(plan_area=plan_area(pts, up) * scale ** 2)
+        for key in ("cut", "fill", "net"):
+            if key in m.extra:
+                out[key] = float(m.extra[key]) * scale ** 3
+        if "base" in m.extra:
+            out["base_height"] = float(m.extra["base"]) * scale
+    elif m.kind == SECTION and len(pts) >= 2:
+        out.update(length=float(horiz[0]) * scale)
+        for key in ("relief", "width"):
+            if key in m.extra:
+                out[key] = float(m.extra[key]) * scale
     return out
 
 
@@ -149,6 +175,12 @@ def format_length(v: float, unit: str) -> str:
             return f"{v * 100.0:.1f} cm"
         return f"{v:,.2f} m"
     return f"{v:,.3f} {unit}"
+
+
+def format_volume(v: float, unit: str) -> str:
+    if unit == "m":
+        return f"{v:,.1f} m³" if abs(v) < 1e6 else f"{v / 1e6:,.3f} Mm³"
+    return f"{v:,.3f} {unit}³"
 
 
 def format_area(v: float, unit: str) -> str:
@@ -167,10 +199,122 @@ def summary(m: Measurement, up, scale: float, unit: str) -> str:
         return f"Δh {format_length(k['vertical'], unit)}"
     if m.kind == POLYLINE and "length" in k:
         return f"{format_length(k['length'], unit)} over {len(m.points) - 1} segments"
+    if m.kind == VOLUME:
+        if "net" not in k:
+            return "volume: no surface inside"
+        return (f"fill {format_volume(k['fill'], unit)}, cut {format_volume(k['cut'], unit)} "
+                f"over {format_area(k['plan_area'], unit)}")
+    if m.kind == SECTION and "length" in k:
+        relief = f", relief {format_length(k['relief'], unit)}" if "relief" in k else ""
+        return f"section {format_length(k['length'], unit)}{relief}"
     if m.kind == AREA and "area" in k:
         return (f"{format_area(k['plan_area'], unit)} plan, {format_area(k['area'], unit)} surface,"
                 f" perimeter {format_length(k['perimeter'], unit)}")
     return ""
+
+
+# ---- surface measurements (volume, cross-section) -----------------------------------------
+
+def _plan_xy(pts: np.ndarray, up) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    a, b = plane_basis(up)
+    pts = np.asarray(pts, dtype=np.float64)
+    return pts @ a, pts @ b, pts @ _unit(up)
+
+
+def _inside_polygon(x: np.ndarray, y: np.ndarray, px: np.ndarray, py: np.ndarray) -> np.ndarray:
+    """Even-odd point-in-polygon for many points (vectorised over points)."""
+    inside = np.zeros(len(x), dtype=bool)
+    n = len(px)
+    j = n - 1
+    for i in range(n):
+        xi, yi, xj, yj = px[i], py[i], px[j], py[j]
+        cross = (yi > y) != (yj > y)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            xint = (xj - xi) * (y - yi) / (yj - yi) + xi
+        inside ^= cross & (x < xint)
+        j = i
+    return inside
+
+
+def surface_volume(points: np.ndarray | None, polygon: np.ndarray, up, *,
+                   base: str = "plane", cell: float | None = None) -> dict:
+    """Cut / fill between the model surface and a base inside a plan polygon.
+
+    The surface is the top of the splat centres per grid cell (the 90th height percentile,
+    robust to a few floaters); the base is the plane through the polygon's vertices
+    (``base="plane"``, a stockpile on a slope) or the lowest vertex (``"lowest"``).
+    ``fill`` is material above the base, ``cut`` the void below it; scene units.
+    """
+    poly = np.asarray(polygon, dtype=np.float64).reshape(-1, 3)
+    if points is None or len(points) == 0 or len(poly) < 3:
+        return {}
+    px, py, pz = _plan_xy(poly, up)
+    lo_x, hi_x, lo_y, hi_y = px.min(), px.max(), py.min(), py.max()
+    x, y, z = _plan_xy(points, up)
+    box = (x >= lo_x) & (x <= hi_x) & (y >= lo_y) & (y <= hi_y)
+    x, y, z = x[box], y[box], z[box]
+    keep = _inside_polygon(x, y, px, py)
+    x, y, z = x[keep], y[keep], z[keep]
+    if len(z) < 3:
+        return {}
+    span = max(hi_x - lo_x, hi_y - lo_y)
+    if cell is None:
+        cell = max(span / 200.0, math.sqrt((hi_x - lo_x) * (hi_y - lo_y) / max(len(z), 1)) * 2.0)
+    ix = np.floor((x - lo_x) / cell).astype(np.int64)
+    iy = np.floor((y - lo_y) / cell).astype(np.int64)
+    key = ix * 1_000_003 + iy
+    order = np.lexsort((z, key))
+    key_s, z_s = key[order], z[order]
+    starts = np.r_[0, np.flatnonzero(np.diff(key_s)) + 1]
+    ends = np.r_[starts[1:], len(key_s)]
+    top = z_s[np.minimum(starts + ((ends - starts - 1) * 0.9).astype(np.int64), ends - 1)]
+    cx = lo_x + (ix[order][starts] + 0.5) * cell
+    cy = lo_y + (iy[order][starts] + 0.5) * cell
+    if base == "lowest":
+        base_h = np.full(len(top), float(pz.min()))
+    else:
+        A = np.c_[px, py, np.ones(len(px))]
+        coef, *_ = np.linalg.lstsq(A, pz, rcond=None)
+        base_h = coef[0] * cx + coef[1] * cy + coef[2]
+    dh = top - base_h
+    area = cell * cell
+    fill = float(np.clip(dh, 0.0, None).sum() * area)
+    cut = float(np.clip(-dh, 0.0, None).sum() * area)
+    return {"fill": fill, "cut": cut, "net": fill - cut, "base": float(np.mean(base_h)),
+            "cell": float(cell), "cells": int(len(top)), "mode": base}
+
+
+def section_profile(points: np.ndarray | None, a, b, up, *, width: float | None = None,
+                    bins: int = 400) -> dict:
+    """A vertical profile along the plan line a -> b: the surface height (top of the splat
+    centres in a slab ``width`` wide) at ``bins`` stations. Distances / heights in scene units."""
+    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
+    upn = _unit(up)
+    d = (b - a) - upn * float((b - a) @ upn)
+    length = float(np.linalg.norm(d))
+    if points is None or len(points) == 0 or length <= 0:
+        return {}
+    d /= length
+    side = np.cross(upn, d)
+    if width is None:
+        width = max(length * 0.01, 1e-6)
+    v = np.asarray(points, dtype=np.float64) - a
+    s = v @ d
+    off = v @ side
+    sel = (s >= 0) & (s <= length) & (np.abs(off) <= width * 0.5)
+    s, h = s[sel], (v[sel] @ upn) + float(a @ upn)
+    if len(s) < 2:
+        return {"length": length, "width": float(width)}
+    idx = np.minimum((s / length * bins).astype(np.int64), bins - 1)
+    order = np.lexsort((h, idx))
+    idx_s, h_s = idx[order], h[order]
+    starts = np.r_[0, np.flatnonzero(np.diff(idx_s)) + 1]
+    ends = np.r_[starts[1:], len(idx_s)]
+    top = h_s[np.minimum(starts + ((ends - starts - 1) * 0.9).astype(np.int64), ends - 1)]
+    station = (idx_s[starts] + 0.5) / bins * length
+    return {"length": length, "width": float(width), "relief": float(top.max() - top.min()),
+            "min": float(top.min()), "max": float(top.max()),
+            "_s": station.tolist(), "_h": top.tolist()}
 
 
 # ---- picking ---------------------------------------------------------------------------------
@@ -320,13 +464,14 @@ class MeasureSet:
         buf = io.StringIO()
         writer = csv.writer(buf)
         unit = self.unit(georef.georeferenced)
-        writer.writerow(["id", "kind", "label", "vertex", "x", "y", "z", "value"])
+        writer.writerow(["id", "kind", "label", "vertex", "x", "y", "z", "value", "note"])
         for m in self.items:
             value = summary(m, up, self.scale, unit)
             for i, p in enumerate(m.points):
                 w = georef.to_world(p)
                 writer.writerow([m.ident, m.kind, m.label, i, f"{w[0]:.4f}", f"{w[1]:.4f}",
-                                 f"{w[2]:.4f}", value if i == 0 else ""])
+                                 f"{w[2]:.4f}", value if i == 0 else "",
+                                 m.note if i == 0 else ""])
         return buf.getvalue()
 
     def to_geojson(self, georef: Georef, up) -> str:
@@ -341,11 +486,11 @@ class MeasureSet:
                 coords.append([ll[0], ll[1], float(w[2])] if ll else [float(c) for c in w])
             if m.kind == POINT:
                 geom = {"type": "Point", "coordinates": coords[0]}
-            elif m.kind == AREA:
+            elif m.kind in (AREA, VOLUME):
                 geom = {"type": "Polygon", "coordinates": [coords + [coords[0]]]}
             else:
                 geom = {"type": "LineString", "coordinates": coords}
-            props = {"id": m.ident, "kind": m.kind, "label": m.label,
+            props = {"id": m.ident, "kind": m.kind, "label": m.label, "note": m.note,
                      "summary": summary(m, up, self.scale, unit),
                      **{k: round(v, 4) for k, v in metrics(m, up, self.scale).items()}}
             features.append({"type": "Feature", "geometry": geom, "properties": props})

@@ -145,6 +145,6 @@ def test_json_round_trip_and_exports() -> None:
 
 def test_unknown_kind_is_rejected() -> None:
     with pytest.raises(ValueError):
-        M.Measurement.from_json({"kind": "volume", "points": []})
+        M.Measurement.from_json({"kind": "teleport", "points": []})
     with pytest.raises(ValueError):
-        M.MeasureSet().set_tool("volume")
+        M.MeasureSet().set_tool("teleport")

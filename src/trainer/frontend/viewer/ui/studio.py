@@ -410,7 +410,7 @@ class StudioUI:
             tools = self.scene_tools
             if tools is not None and (tools.ws.gizmo.active or tools.ws.gizmo.hover):
                 return spy.CursorShape.hand
-            if tools is not None and tools.ws.measures.tool:
+            if tools is not None and (tools.ws.measures.tool or tools.ws.inspect):
                 return spy.CursorShape.crosshair
             return None
         cursor = imgui.get_mouse_cursor()
