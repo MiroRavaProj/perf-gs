@@ -11,6 +11,7 @@ splats it already holds.
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from trainer.data.dataset import simple_camera
 from trainer.frontend.viewer.viewer import Viewer
@@ -125,3 +126,43 @@ def test_orthophoto_renders_the_model_from_above(gpu_device) -> None:
                                 frame, extent, gsd)
     assert ortho.shape[2] == 4 and min(ortho.shape[:2]) >= 30
     assert (ortho[..., 3] > 128).mean() > 0.5          # mostly covered by the splats
+
+
+def test_far_views_draw_fewer_splats_instead_of_growing_past_the_cap() -> None:
+    """The sort buffer grew with every wider view until the VRAM was full; past its cap a
+    model in importance order draws its most visible splats, and zooming in restores all."""
+    import threading
+    from types import SimpleNamespace
+
+    class _Stats:
+        def __init__(self):
+            self.values = np.zeros(2, np.uint32)
+
+        def to_numpy(self):
+            return self.values.copy()
+
+        def copy_from_numpy(self, data):
+            self.values = np.asarray(data, np.uint32).copy()
+
+    stats = _Stats()
+    grown = []
+    viewer = SimpleNamespace(
+        _pipeline=SimpleNamespace(max_sort_pairs=1000,
+                                  buffers=SimpleNamespace(sort=SimpleNamespace(stats=stats))),
+        _pair_fraction=1.0, _pair_warned=False, _lod_ready=True, _scene_dirty=threading.Event(),
+        _pair_cap=lambda: 1500, width=64, height=64, _explicit_sort_pairs=None,
+        state=SimpleNamespace(notify=lambda *_a: None),
+        _reallocate_keeping_splats=lambda w, h, pairs: grown.append(pairs))
+    check = Viewer._check_sort_overflow
+
+    stats.values[:] = (1200, 1)              # first overflow: grows, but only to the cap
+    assert check(viewer) and grown == [1500]
+    viewer._pipeline.max_sort_pairs = 1500
+    stats.values[:] = (6000, 1)              # far view: needs 4x the cap
+    assert check(viewer) and grown == [1500]  # no further growth
+    assert viewer._pair_fraction == pytest.approx(0.85 * 1500 / 6000)
+    stats.values[:] = (200, 0)               # zoomed in: the whole model would need ~940
+    assert check(viewer) and viewer._pair_fraction == 1.0
+    stats.values[:] = (800, 0)
+    assert not check(viewer)
+    assert stats.values.tolist() == [0, 0]   # per-frame figures

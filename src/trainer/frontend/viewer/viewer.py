@@ -233,6 +233,8 @@ class _Presenter:
 #: their ping-pong copies and the per-bucket raster checkpoints).
 MAX_VIEWER_SORT_PAIRS = 150_000_000
 PAIR_BYTES = 88
+#: Share of the GPU's memory the viewer's sort buffer may grow to (24 GB -> ~41M pairs).
+PAIR_VRAM_SHARE = 0.15
 
 
 class ViewerMemoryError(RuntimeError):
@@ -340,6 +342,7 @@ class Viewer:
 
         self._has_data = False
         self._pair_warned = False
+        self._pair_fraction = 1.0      # share drawn when a far view exceeds the pair cap
         self._snapshot_warned = False
         # Before/after comparison: a second model in its own render pipeline.
         self._compare: TrainingPipeline | None = None
@@ -460,32 +463,60 @@ class Viewer:
         return fit_capacity(MAX_VIEWER_SORT_PAIRS, free, lambda pairs: self._pipeline_bytes(
             self.max_splats, self.width, self.height, max(1, pairs)))
 
+    def _pair_cap(self) -> int:
+        """Most sort pairs the viewer may hold: a fixed share of the GPU's memory (and what
+        fits now). Without it the buffer grew with every wider view until the VRAM was full."""
+        limit = self._pair_limit()
+        try:
+            from trainer.backend.memory.budget import query_video_memory
+            measured = query_video_memory(self.device.info.adapter_name)
+        except Exception:       # noqa: BLE001
+            measured = None
+        if measured is None:
+            return limit
+        return int(min(limit, PAIR_VRAM_SHARE * measured[0] // PAIR_BYTES))
+
     def _check_sort_overflow(self) -> bool:
-        """Grow the sort-pair buffer when the last frame dropped pairs; True if it grew.
+        """Keep the last frame's tile pairs within the sort buffer; True if it must redraw.
 
         Pairs are emitted front to back, so an overflow silently drops the *farthest*
-        splats: zooming out over a large model clipped its background. Growing the
-        buffer (and re-rendering) restores them.
+        splats: zooming out over a large model clipped its background. The buffer grows up to
+        :meth:`_pair_cap`; past that, a model in level-of-detail order draws only its most
+        visible splats in such views (:attr:`_pair_fraction`), so the whole scene still shows
+        and the VRAM stays bounded. Zooming back in restores every splat.
         """
         stats = self._pipeline.buffers.sort.stats
         peak, overflows = (int(v) for v in stats.to_numpy().view(np.uint32)[:2])
-        if not overflows:
-            return False
-        stats.copy_from_numpy(np.zeros(2, dtype=np.uint32))
+        stats.copy_from_numpy(np.zeros(2, dtype=np.uint32))     # per-frame figures
         current = self._pipeline.max_sort_pairs
-        limit = self._pair_limit()
-        want = min(limit, max(int(peak * 1.25), current * 3 // 2))
-        if want <= current:
+        fraction = self._pair_fraction
+        need = int(peak / max(fraction, 1e-3))      # pairs the whole model would emit
+        if not overflows:
+            if fraction < 1.0 and need < 0.7 * current:          # zoomed back in
+                self._pair_fraction = min(1.0, 0.85 * current / max(1, need))
+                self._scene_dirty.set()
+                return True
+            return False
+        want = min(self._pair_cap(), max(int(need * 1.25), current * 3 // 2))
+        if want > current:
+            self._reallocate_keeping_splats(self.width, self.height, want)
+            self._explicit_sort_pairs = want
+            print(f"[Viewer] sort buffer grown to {want:,} pairs (frame needed {need:,})")
+            self._scene_dirty.set()
+            return True
+        if self._lod_ready:
+            self._pair_fraction = max(0.02, min(1.0, 0.85 * current / max(1, need)))
             if not self._pair_warned:
                 self._pair_warned = True
-                self.state.notify("Model too large for the free VRAM at this zoom: "
-                                  "the farthest splats are skipped")
-            return False
-        self._reallocate_keeping_splats(self.width, self.height, want)
-        self._explicit_sort_pairs = want
-        print(f"[Viewer] sort buffer grown to {want:,} pairs (frame needed {peak:,})")
-        self._scene_dirty.set()
-        return True
+                print(f"[Viewer] far view needs {need:,} sort pairs; drawing the most visible "
+                      f"{self._pair_fraction:.0%} of the splats within {current:,}")
+            self._scene_dirty.set()
+            return True
+        if not self._pair_warned:
+            self._pair_warned = True
+            self.state.notify("Model too large for the viewer's VRAM share at this zoom: "
+                              "the farthest splats are skipped")
+        return False
 
     def _reallocate_keeping_splats(self, width: int, height: int, pairs: int) -> None:
         """Re-allocate the viewer pipeline (frame size / sort pairs), keeping the splats.
@@ -560,6 +591,7 @@ class Viewer:
         self._has_data = count > 0
         self._splat_count = count
         self._lod_ready = False         # training order, not importance order
+        self._pair_fraction = 1.0
         _model_changed(self)
         self.invalidate_scene()
 
@@ -571,7 +603,7 @@ class Viewer:
         if not self._lod_ready or n <= 0:
             return None
         ws = self.workspace
-        frac = ws.lod_static
+        frac = ws.lod_static * self._pair_fraction
         if moving and n > LOD_MIN_SPLATS:
             frac *= ws.lod_moving
         if frac >= 0.999:
@@ -701,6 +733,7 @@ class Viewer:
             self._has_data = count > 0
             self._splat_count = count
             self._lod_ready = True
+            self._pair_fraction = 1.0
         rig = getattr(self, "_rig", None)
         if rig is not None and count:
             try:
@@ -750,6 +783,7 @@ class Viewer:
             self._has_data = count > 0
             self._splat_count = count
             self._lod_ready = True
+            self._pair_fraction = 1.0
         try:
             self._rig.set_scene_points(means)
         except Exception as error:  # noqa: BLE001
