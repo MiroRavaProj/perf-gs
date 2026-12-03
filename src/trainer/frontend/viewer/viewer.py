@@ -244,6 +244,9 @@ class ViewerMemoryError(RuntimeError):
     caught), so every growth is checked against the measured budget first."""
 
 
+#: Consecutive failed frames before the viewer gives up (one is reported and survived).
+MAX_FRAME_FAILURES = 5
+
 #: Below this the whole model always draws; above it the camera moves on a coarse version.
 LOD_MIN_SPLATS = 2_000_000
 
@@ -1516,6 +1519,22 @@ class Viewer:
             self.device, self._pipeline, self.runtime,
             on_reload=self.invalidate_scene) if self.hot_reload else None
         last_time = time.perf_counter()
+        failures = 0
+
+        def _recover_frame(surface, w, h, fmt, ui) -> None:
+            if ui is not None:
+                try:
+                    from imgui_bundle import imgui
+                    imgui.render()           # close a frame the failure left open
+                except Exception:            # noqa: BLE001 - it was already closed
+                    pass
+            try:
+                with self.runtime.queue_scope():
+                    self.runtime.wait_for_idle()
+                    surface.configure(width=w, height=h, format=fmt)
+            except Exception as error:      # noqa: BLE001
+                print(f"[Viewer] surface reset after a failed frame failed: {error}")
+            self.invalidate_scene()
 
         try:
             while not window.should_close() and not self._stop_event.is_set():
@@ -1570,12 +1589,19 @@ class Viewer:
                 try:
                     render_frame(dt)
                     self._last_error = None
+                    failures = 0
                 except Exception as e:
-                    self._report_error("frame failed; viewer stopped", e)
-                    # A frame failure may leave the acquired surface image unpresented;
-                    # close the viewer without aborting active training.
-                    self._stop_event.set()
-                    break
+                    failures += 1
+                    if failures >= MAX_FRAME_FAILURES:
+                        self._report_error("frame failed; viewer stopped", e)
+                        # Close the viewer without aborting active training.
+                        self._stop_event.set()
+                        break
+                    # One bad frame (a UI glitch) must not end the session: report it,
+                    # reset the swapchain (the acquired image may be unpresented) and the
+                    # ImGui frame, and keep going.
+                    self._report_error("frame failed; recovering", e)
+                    _recover_frame(surface, surf_w, surf_h, present_format, ui)
 
                 # Even a cached scene submits a UI pass and presents on the training GPU:
                 # while training, pace the loop (faster while navigating). Wait outside the locks.

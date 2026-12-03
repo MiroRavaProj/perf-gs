@@ -62,6 +62,7 @@ class TileCache:
         self._queue: queue.LifoQueue = queue.LifoQueue()   # newest view first
         self._textures: dict[tuple, object] = {}
         self._order: list[tuple] = []
+        self._used: dict[tuple, int] = {}      # UI frame each texture was last drawn in
         self.errors = 0
         self.revision = 0            # bumps when a tile arrives (the map redraws)
         for _ in range(workers):
@@ -80,9 +81,11 @@ class TileCache:
 
     def texture(self, device, source: TileSource, z: int, x: int, y: int):
         """A GPU texture of the tile (created on first use, LRU-capped), or None if not loaded."""
+        from trainer.frontend.viewer.ui import textures as ui_textures
         key = (source.key, z, x, y)
         tex = self._textures.get(key)
         if tex is not None:
+            self._used[key] = ui_textures.frame()
             return tex
         pix = self.get(source, z, x, y)
         if pix is None:
@@ -93,8 +96,16 @@ class TileCache:
             usage=spy.TextureUsage.shader_resource, data=pix, label="basemap_tile")
         self._textures[key] = tex
         self._order.append(key)
-        while len(self._order) > MAX_TEXTURES:
-            _release_ui_texture(self._textures.pop(self._order.pop(0), None))
+        self._used[key] = ui_textures.frame()
+        # Oldest first, never one this frame already drew (its ID is in the draw data).
+        excess = len(self._order) - MAX_TEXTURES
+        for old in [k for k in self._order if not ui_textures.used_this_frame(self._used[k])]:
+            if excess <= 0:
+                break
+            self._order.remove(old)
+            self._used.pop(old, None)
+            ui_textures.release_later(self._textures.pop(old, None))
+            excess -= 1
         return tex
 
     def drop_queue(self) -> None:
@@ -138,16 +149,9 @@ class TileCache:
 
 
 def _release_ui_texture(tex) -> None:
-    """Let the ImGui bridge forget an evicted tile (it keeps every registered texture alive)."""
-    if tex is None:
-        return
-    try:
-        from slangpy.ui import imgui_bundle as bridge
-        tid = bridge._TEXTURE_IDS_BY_PY_ID.get(id(tex))
-        if tid is not None:
-            bridge._release_texture(tid)
-    except Exception:       # noqa: BLE001 - private API; worst case the tile stays resident
-        pass
+    """Release a UI texture once no rendered frame can still reference it."""
+    from trainer.frontend.viewer.ui import textures as ui_textures
+    ui_textures.release_later(tex)
 
 
 def _http_get(url: str, timeout: float = 10.0) -> bytes:

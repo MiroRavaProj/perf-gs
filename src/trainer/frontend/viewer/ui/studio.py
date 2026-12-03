@@ -476,6 +476,8 @@ class StudioUI:
         draw_data = imgui.get_draw_data()
         bridge.sync_draw_data_textures(self._device, self._renderer, draw_data)
         bridge.render_imgui_draw_data(self._renderer, draw_data, target, encoder)
+        from trainer.frontend.viewer.ui import textures as ui_textures
+        ui_textures.end_frame()      # evicted UI textures are released a frame later
 
     # ---- widgets -----------------------------------------------------------------------------
 

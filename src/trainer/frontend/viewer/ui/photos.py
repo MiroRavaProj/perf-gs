@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-MAX_TEXTURES = 12
+MAX_TEXTURES = 32
 
 
 class PhotoCache:
@@ -22,16 +22,19 @@ class PhotoCache:
         self._pixels: dict[tuple[str, int], np.ndarray | None] = {}
         self._pending: set[tuple[str, int]] = set()
         self._textures: OrderedDict[tuple[str, int], object] = OrderedDict()
+        self._used: dict[tuple[str, int], int] = {}     # UI frame each was last drawn in
         self._sem = threading.Semaphore(workers)
 
     def texture(self, device, path: Path | None, max_px: int):
         """(texture, (w, h)) of the photo at ``path`` shrunk to ``max_px``, or None while it loads."""
         if path is None:
             return None
+        from trainer.frontend.viewer.ui import textures as ui_textures
         key = (str(path), int(max_px))
         tex = self._textures.get(key)
         if tex is not None:
             self._textures.move_to_end(key)
+            self._used[key] = ui_textures.frame()
             return tex
         with self._lock:
             pix = self._pixels.get(key, False)
@@ -50,9 +53,17 @@ class PhotoCache:
         with self._lock:
             self._pixels.pop(key, None)
         self._textures[key] = tex
-        while len(self._textures) > MAX_TEXTURES:
-            from trainer.frontend.viewer.basemap import _release_ui_texture
-            _release_ui_texture(self._textures.popitem(last=False)[1][0])
+        self._used[key] = ui_textures.frame()
+        # Least recently used first, never one this frame already drew: the inspector can
+        # list more photos than the cache holds, and an evicted ID still in the draw data
+        # failed the frame ("Unknown imgui texture ID").
+        excess = len(self._textures) - MAX_TEXTURES
+        for old in [k for k in self._textures if not ui_textures.used_this_frame(self._used[k])]:
+            if excess <= 0:
+                break
+            ui_textures.release_later(self._textures.pop(old)[0])
+            self._used.pop(old, None)
+            excess -= 1
         return tex
 
     def _load(self, key: tuple[str, int]) -> None:
