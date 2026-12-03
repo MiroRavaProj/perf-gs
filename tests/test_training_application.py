@@ -213,7 +213,7 @@ def test_pipeline_factory_separates_configuration_ownership(monkeypatch) -> None
         "--w-alpha", "0.4", "--opacity-reg", "0.03", "--scale-reg", "0.07",
         "--densify-mode", "structure_aware", "--sad-lambda-l2", "1.5",
     )
-    scene = Namespace(width=64, height=32)
+    scene = Namespace(width=64, height=32, train_indices=[0, 1])
 
     result = create_pipeline(device="device", gpu_lock="lock", scene=scene,
                              max_splats=123, config=RunConfig.from_args(args, 1.0))

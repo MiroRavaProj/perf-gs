@@ -85,7 +85,7 @@ def test_presets_supply_defaults_that_explicit_flags_override() -> None:
         assert RunConfig.from_args(args, 1).structure.rank_split_families == (name in ("quality", "quality+"))
         assert args.width is None and args.height is None and args.downsample is None
         assert args.auto_lens and args.stereo_init and args.lr_recipe == "short"
-        assert not RunConfig.from_args(args, 1).ppisp
+        assert RunConfig.from_args(args, 1).ppisp       # on by default in every preset
     assert parse_args(["--stbn-pixel-fraction", "1", "--preset", "ultrafast"]).stbn_pixel_fraction == 1
     assert parse_args(["--preset", "quality", "--max-splats", "500000"]).max_splats == 500000
     plus = parse_args(["--preset", "quality+", "--iters", "700"])
@@ -95,13 +95,14 @@ def test_presets_supply_defaults_that_explicit_flags_override() -> None:
         parser.parse_args(["--preset", "perf"])
 
 
-def test_ppisp_is_opt_in_and_does_not_change_shader_specialization() -> None:
+def test_ppisp_is_on_by_default_and_does_not_change_shader_specialization() -> None:
     from trainer.config.resolve import shader_specialization
 
-    args = _args("--preset", "ultrafast", "--ppisp")
+    args = _args("--preset", "ultrafast")
     assert RunConfig.from_args(args, 1.0).ppisp
-    assert shader_specialization(args) == shader_specialization(_args("--preset", "ultrafast"))
-    assert not RunConfig.from_args(_args("--ppisp", "--no-ppisp"), 1.0).ppisp
+    off = _args("--preset", "ultrafast", "--no-ppisp")
+    assert not RunConfig.from_args(off, 1.0).ppisp
+    assert shader_specialization(args) == shader_specialization(off)
 
 
 @pytest.mark.parametrize("cap", [0, 700, 3300])

@@ -380,7 +380,7 @@ SETTINGS: tuple[Setting, ...] = (
                  "0 = off (no samples, empty graph).",
             minimum=0, maximum=10_000, speed=10, note="0 = off"),
 
-    Setting("ppisp", "PPISP photometric compensation", "appearance", bool, default=False,
+    Setting("ppisp", "PPISP photometric compensation", "appearance", bool, default=True,
             about="Fit exposure, white balance and tone response for each training view.",
             help="Fit per-view exposure, white balance and camera response during training "
                  "(Deutsch et al., arXiv:2601.18336). Evaluation and export use canonical appearance."),

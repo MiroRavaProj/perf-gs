@@ -236,9 +236,9 @@ def test_ppisp_is_a_run_setting_without_opening_advanced_settings() -> None:
     assert not checkbox.shown
     ready(session)
     view.sample()
-    assert checkbox.shown and checkbox.enabled and not checkbox.info["value"]()
-    checkbox.change(True)
-    assert session.setup.get("ppisp")
+    assert checkbox.shown and checkbox.enabled and checkbox.info["value"]()     # on by default
+    checkbox.change(False)
+    assert not session.setup.get("ppisp")
     session.training_initializing(3000)
     view.sample()
     assert not checkbox.shown
