@@ -281,6 +281,7 @@ def build_parser() -> argparse.ArgumentParser:
                          "with --mip-splatting; vanilla uses 0.3 with no compensation.")
     _shared(parser, "sh_degree")
     _shared(parser, "sh_band_interval")
+    _shared(parser, "ppisp")
     parser.add_argument("--sample-mode", type=str, default="sadgs", choices=["ours", "sadgs"],
                     help="per-iteration train-camera draw. 'ours': "
                          "np.random.default_rng(seed).integers over the name-sorted "
