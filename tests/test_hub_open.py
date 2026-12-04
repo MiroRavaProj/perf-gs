@@ -179,7 +179,7 @@ def test_native_export_dialog_saves_only_on_selection(tmp_path, monkeypatch, sav
     hub.app.viewer = SimpleNamespace(suspend_rendering=lambda: None, resume_rendering=lambda: None)
     dest = tmp_path / "my-model.ply"
     monkeypatch.setattr(platform, "save_file_dialog", lambda _: dest.with_suffix("") if save else None)
-    monkeypatch.setattr(export, "save_ply", lambda _, path: path.write_bytes(b"model"))
+    monkeypatch.setattr(export, "save_ply", lambda _, path, **_kw: path.write_bytes(b"model"))
     assert hub._hub_export_ply() == save
     assert dest.is_file() == save
     assert state.snapshot().unexported != save
@@ -204,7 +204,7 @@ def test_failed_export_preserves_existing_file_and_model(tmp_path, monkeypatch):
     dest = tmp_path / "model.ply"
     dest.write_bytes(b"previous")
     monkeypatch.setattr(platform, "save_file_dialog", lambda _: dest)
-    def fail(_, path):
+    def fail(_, path, **_kw):
         path.write_bytes(b"partial")
         raise OSError("out of disk space")
     monkeypatch.setattr(export, "save_ply", fail)

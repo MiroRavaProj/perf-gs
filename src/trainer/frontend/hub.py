@@ -421,7 +421,12 @@ class TrainingHub:
         try:
             with TemporaryDirectory(dir=path.parent) as staging:
                 pending = Path(staging) / path.name
-                save_ply(self.app._pipeline, pending)
+                setup = getattr(state, "setup", None)
+                cleanup = (bool(setup.get("export_cleanup")) if setup is not None
+                           else bool(getattr(self.app.args, "export_cleanup", False)))
+                removed = save_ply(self.app._pipeline, pending, remove_floaters=cleanup)
+                if removed:
+                    state.log(f"left {removed:,} splats out of the export")
                 pending.replace(path)
         except Exception as error:                     # noqa: BLE001
             state.result_failed(f"Could not write {path}: {error}")

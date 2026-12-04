@@ -130,6 +130,7 @@ def build_parser() -> argparse.ArgumentParser:
                         default=RegularizationConfig.opacity_weight)
     parser.add_argument("--scale-reg", type=float, default=RegularizationConfig.scale_weight)
     _shared(parser, "anisotropy_reg")
+    _shared(parser, "export_cleanup")
     _shared(parser, "max_anisotropy")
     parser.add_argument("--w-alpha", type=float, default=LossConfig.alpha_weight,
                     help="alpha loss weight; set > 0 for RGBA targets (e.g. 1.0)")

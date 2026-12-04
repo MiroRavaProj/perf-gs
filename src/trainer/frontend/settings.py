@@ -312,6 +312,11 @@ SETTINGS: tuple[Setting, ...] = (
                  "per megapixel of the training image. Such splats barely change "
                  "any image. 0 = off.",
             minimum=0.0, maximum=50.0, speed=0.01, fmt="%.2f", note="0 = off"),
+    Setting("export_cleanup", "remove floaters on export", "eval", bool, default=False,
+            about="Exported .ply files leave out invisible splats and isolated blobs floating in "
+                  "empty space. The trained model itself is not changed.",
+            help="drop splats under 1/255 opacity and spatially isolated splats (mean distance "
+                 "to their 8 nearest splats over 6x their neighbourhood's) from exported .ply files."),
     Setting("anisotropy_reg", "needle suppression", "densify", float, default=0.0,
             about="Penalizes splats stretched beyond the max elongation: big models fake texture "
                   "with needle splats that streak from new viewpoints. Experimental; 0 = off.",

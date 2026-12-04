@@ -109,7 +109,7 @@ PASSES = ("camera_dump", "test_psnr", "eval_sweep", "test_report", "render_fps",
 
 def test_save_ply_without_scoring(tmp_path, monkeypatch):
     saved = []
-    monkeypatch.setattr(post_training, "save_ply", lambda pipeline, path: saved.append(path))
+    monkeypatch.setattr(post_training, "save_ply", lambda pipeline, path, **_kw: saved.append(path))
     post_training.run_post_training(
         pipeline=None, scene=None,
         args=SimpleNamespace(profile_run=False, compute_final_metrics=False, evaluation=False,
@@ -144,7 +144,7 @@ def test_uninterrupted_passes_still_complete(kind, tmp_path, monkeypatch) -> Non
     pipeline = _Pipeline()
     stream = io.StringIO()
     monkeypatch.setattr(post_training, "save_ply",
-                        lambda _pipeline, path: path.write_text("model"))
+                        lambda _pipeline, path, **_kw: path.write_text("model"))
 
     _run_pass(kind, pipeline, ViewerSession(None), tmp_path, stream)
 

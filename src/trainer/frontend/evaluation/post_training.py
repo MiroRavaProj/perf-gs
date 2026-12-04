@@ -178,6 +178,8 @@ def run_post_training(
         ply_path = run_dir / "output.ply"
         progress("writing the .ply", 0.92)
         checkpoint()
-        save_ply(pipeline, ply_path)
-        print(f"saved ply:               {ply_path}")
+        removed = save_ply(pipeline, ply_path,
+                           remove_floaters=bool(getattr(args, "export_cleanup", False)))
+        print(f"saved ply:               {ply_path}"
+              + (f" ({removed:,} floaters removed)" if removed else ""))
         print(f"done in {time.time() - t_start:.1f}s")
