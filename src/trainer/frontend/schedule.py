@@ -112,9 +112,9 @@ class LearningRateSchedule:
     to ``[1]`` times their base over the run."""
 
     def __init__(self, base: AdamLRs, extent: float, mean_steps: int, iterations: int,
-                 scale_rotation_decay: tuple[float, float]) -> None:
+                 scale_rotation_decay: tuple[float, float], mean_start_scale: float = 1.0) -> None:
         self._base = base
-        self._mean_init = base.mean * extent
+        self._mean_init = max(base.mean * extent * mean_start_scale, base.mean * 1e-2 * extent)
         self._mean_final = base.mean * 1e-2 * extent
         self._mean_steps = mean_steps
         self._iterations = iterations

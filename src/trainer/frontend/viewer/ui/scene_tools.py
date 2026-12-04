@@ -65,6 +65,7 @@ class SceneToolsUI:
         self._map_press: tuple[float, float] | None = None
         self._map_drag = False
         self._map_hover = None
+        self._box_cams: tuple | None = None
         from trainer.frontend.viewer.ui.photos import PhotoCache
         self._photos = PhotoCache()
         self._shown = False
@@ -826,12 +827,109 @@ class SceneToolsUI:
     def sections(self, view, info) -> None:
         if not info.has_data:
             return
+        self._refine_section(view)
         self._measure_section()
         self._photos_section()
         self._products_section(view)
         self._views_section()
         self._clip_section()
         self._georef_section()
+
+    def _refine_section(self, view) -> None:
+        """Detail refinement: continue the finished model on sharper photos."""
+        from imgui_bundle import imgui
+        from trainer.frontend.refine import RESOLUTIONS
+        from trainer.frontend.viewer.ui.studio import TEXT_DIM, _label
+        st, ws = self.st, self.ws
+        if not (getattr(view, "has_result", False) and getattr(view, "trainable", False)):
+            return
+        opts = ws.refine
+        if not st._section("Refine details", self._icon("WAND_MAGIC_SPARKLES"),
+                           default_open=False, summary=opts.resolution):
+            return
+        imgui.push_style_color(imgui.Col_.text.value, self._u32(*TEXT_DIM))
+        imgui.text_wrapped("Sharp from afar but soft up close? The model was trained on "
+                           "downsampled photos. Refining continues it on sharper photos, "
+                           "splitting splats where finer detail shows up.")
+        imgui.pop_style_color()
+        imgui.spacing()
+        label_w = 92.0 * st.scale
+
+        def row(caption: str) -> None:
+            imgui.align_text_to_frame_padding()
+            imgui.text_unformatted(caption)
+            imgui.same_line(label_w)
+            imgui.set_next_item_width(-1)
+
+        row("Photos")
+        names = {"2x": "2x training resolution", "full": "Full resolution"}
+        if imgui.begin_combo("##refres", names[opts.resolution]):
+            for r in RESOLUTIONS:
+                if imgui.selectable(names[r], r == opts.resolution)[0]:
+                    opts.resolution = r
+            imgui.end_combo()
+        row("Area")
+        regions = {"all": "Whole scene", "box": "Inside the clip box"}
+        if imgui.begin_combo("##refregion", regions[opts.region]):
+            for r, text in regions.items():
+                if imgui.selectable(text, r == opts.region)[0]:
+                    opts.region = r
+                    if r == "box" and not ws.clip.enabled:
+                        self._toggle_clip()
+            imgui.end_combo()
+        if opts.region == "box":
+            n, total = self._photos_seeing_box()
+            imgui.push_style_color(imgui.Col_.text.value, self._u32(*TEXT_DIM))
+            imgui.text_wrapped(f"{n} of {total} photos see the box. Fewer photos: sharper "
+                               "resolution fits in memory and the minutes go where you look."
+                               if total else "Turn on and place the clip box (Tools > Clip box).")
+            imgui.pop_style_color()
+        row("Tiles")
+        tiling = {"auto": "Automatic (fit RAM / VRAM)", "off": "Off (one pass)"}
+        if imgui.begin_combo("##refchunks", tiling.get(opts.chunks, tiling["auto"])):
+            for r, text in tiling.items():
+                if imgui.selectable(text, r == opts.chunks)[0]:
+                    opts.chunks = r
+            imgui.end_combo()
+        if imgui.is_item_hovered():
+            imgui.set_tooltip("When the sharper photos or the grown model would not fit in "
+                              "memory, refine the area tile by tile: each pass loads only the "
+                              "photos that see its tile and trains only its splats (plus a "
+                              "margin), then the tiles are stitched into one model.")
+        row("Steps")
+        changed, v = imgui.slider_int("##refsteps", int(opts.steps), 1000, 15000, "%d")
+        if changed:
+            opts.steps = int(round(v / 500.0) * 500)
+        row("More splats")
+        changed, v = imgui.slider_float("##refgrow", float(opts.growth), 1.0, 3.0, "up to x%.1f")
+        if changed:
+            opts.growth = float(v)
+        changed, v = imgui.checkbox("Split splats where detail is missing", opts.densify)
+        if changed:
+            opts.densify = v
+        imgui.spacing()
+        busy = bool(getattr(view, "training_live", False) or getattr(view, "busy", False))
+        if st._primary_button(_label(self._icon("WAND_MAGIC_SPARKLES"), "Refine details"),
+                              enabled=not busy):
+            self._request("refine_details")
+        if imgui.is_item_hovered():
+            imgui.set_tooltip("Continue training this model on sharper photos. The current "
+                              "model is kept as before_refine.ply in its run folder.")
+
+    def _photos_seeing_box(self) -> tuple[int, int]:
+        """(photos that see the clip box, all photos), cached per box edit."""
+        from trainer.frontend.refine import box_samples, cameras_seeing_box
+        ws = self.ws
+        cams = [c for s in ws.rig.sets for _, c in s.cameras]
+        if not ws.clip.enabled or not cams:
+            return 0, len(cams)
+        key = (ws.revision, len(cams), tuple(np.round(ws.clip.center, 4)),
+               tuple(np.round(ws.clip.half, 4)), round(ws.clip.yaw_deg, 2))
+        if self._box_cams is None or self._box_cams[0] != key:
+            up = ws.vertical()
+            pts = box_samples(ws.clip.center, ws.clip.axes(up), ws.clip.half)
+            self._box_cams = (key, len(cameras_seeing_box(cams, range(len(cams)), pts)))
+        return self._box_cams[1], len(cams)
 
     def _toggle_inspect(self) -> None:
         ws = self.ws
@@ -1068,6 +1166,8 @@ class SceneToolsUI:
             st._buttons_row([
                 (_label(self._icon("CODE_COMPARE"), "Other model..."), idle,
                  lambda: self._request("compare_open")),
+                (_label(self._icon("CLOCK_ROTATE_LEFT"), "Before refining"), idle,
+                 lambda: self._request("compare_before_refine")),
             ])
 
         imgui.separator_text("Big models")

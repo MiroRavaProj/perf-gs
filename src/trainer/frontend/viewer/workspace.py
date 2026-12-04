@@ -17,6 +17,7 @@ import numpy as np
 
 from trainer.frontend.geo import LOCAL, Georef, format_world, is_projected
 from trainer.frontend.project import Project, SavedView
+from trainer.frontend.refine import RefineOptions
 from trainer.frontend.viewer import measure as M
 from trainer.frontend.viewer.measure import MeasureSet, pick_surface
 from trainer.frontend.viewer.tools import ClipBox, ClipGizmo, FlyTo, Handle, view_matrix
@@ -116,6 +117,7 @@ class Workspace:
         self.clip = ClipBox()
         self.gizmo = ClipGizmo(self.clip)
         self.clip_edit = True
+        self.refine = RefineOptions()
         self.inspect = False
         self.inspect_point: np.ndarray | None = None
         self.inspect_hits: list[PhotoHit] = []

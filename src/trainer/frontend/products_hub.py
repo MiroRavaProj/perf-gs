@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 class ProductsController:
     def __init__(self, hub: TrainingHub) -> None:
         self.hub = hub
+        self.last_refine_backup: str = ""
 
 
     @property
@@ -193,6 +194,12 @@ class ProductsController:
             return
         state.end_activity()
         state.notify(f"Comparing with {path.stem} ({count:,} splats): left of the line", OK)
+
+    def compare_before_refine(self) -> None:
+        if self.last_refine_backup and Path(self.last_refine_backup).is_file():
+            self.compare_open(Path(self.last_refine_backup))
+        else:
+            self.state.notify("No pre-refinement model in this session", WARN)
 
     def compare_close(self) -> None:
         self.viewer.clear_compare()
