@@ -112,7 +112,7 @@ EXPECTED_DEFAULTS = {
     "mip_kernel_size": 0.1,
     "sh_degree": 2,
     "sh_band_interval": 0,
-    "ppisp": False,
+    "ppisp": True,
     "sample_mode": "sadgs",
     "run_name": None,
     "natural_vignetting": False, "lens_strength": None, "auto_lens": True,
