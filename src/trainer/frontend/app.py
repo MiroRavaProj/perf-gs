@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -166,6 +168,17 @@ class TrainingApplication:
         """Load the scene and resolve what depends on it; not the device, pipeline or viewer."""
         self.args.scene = str(scene_dir)
         self.scene_context = scene = load_scene_context(self.args, prepared)
+        from trainer.frontend.settings import SceneScale, apply_scene_scale, scale_summary
+        scale = SceneScale(images=scene.camera_count,
+                           points=int(scene.colmapScene.initial_points["means"].shape[0]))
+        reloaded = self._preset_resolution(scale)
+        if reloaded:
+            self.scene_context = scene = load_scene_context(self.args, None)
+        scaled = apply_scene_scale(self.args, scale)
+        if scaled:
+            print(f"[preset] {scale_summary(scale, preset=self.args.preset)}: " + ", ".join(scaled), flush=True)
+        elif scale.large and getattr(self.args, "scene_size", "standard") != "large":
+            print(f"[preset] {scale_summary(scale, enabled=False)} (--scene-size large)", flush=True)
         validate_training_config(self.args, n_cams=scene.camera_count,
                                  n_train=len(scene.train_indices),
                                  n_test=len(scene.test_indices))
@@ -181,6 +194,31 @@ class TrainingApplication:
             self._write_resolved_config()
             print("[auto-lens] " + json.dumps(dict(beta=strength, fit_contrasts=count,
                                                   total_wall_s=time.perf_counter() - start)), flush=True)
+
+    def _preset_resolution(self, scale) -> bool:
+        """Quality tiers train large scenes on half-resolution photos (more detail for their splat
+        budget). Only with the Large scene presets, when no resolution was chosen and the decoded
+        photos fit in host RAM. Returns True when the scene must be reloaded at the new resolution."""
+        args = self.args
+        current = self.scene_context.colmapScene.downsample
+        if (args.downsample is not None or args.width is not None or args.height is not None
+                or getattr(args, "scene_size", "standard") != "large"):
+            return False
+        wanted = scale.downsample(args.preset, current)
+        if wanted >= current:
+            return False
+        width, height = self.scene_context.width, self.scene_context.height
+        factor = current / wanted
+        needed = scale.images * width * height * factor * factor * 17
+        total = host_memory_bytes()
+        if total is not None and needed > 0.6 * total:
+            print(f"[preset] {args.preset}: half-resolution photos need ~{needed / GIB:.0f} GiB of "
+                  f"{total / GIB:.0f} GiB RAM; training at 1/{current} resolution instead.", flush=True)
+            return False
+        print(f"[preset] {args.preset}: large scene - training on 1/{wanted}-resolution photos "
+              f"(pass --downsample to choose).", flush=True)
+        args.downsample = wanted
+        return True
 
     def start_training(self) -> None:
         self.prepare_training_context()
@@ -1219,6 +1257,28 @@ class TrainingLoop:
             stage_timing=stage_timing,
             stop_reason=self.stop_reason,
         )
+
+
+def host_memory_bytes() -> int | None:
+    """Physical RAM in bytes, or None when the platform does not say."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            class _Status(ctypes.Structure):
+                _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong),
+                            ("total", ctypes.c_ulonglong), ("avail", ctypes.c_ulonglong),
+                            ("page_total", ctypes.c_ulonglong), ("page_avail", ctypes.c_ulonglong),
+                            ("virtual_total", ctypes.c_ulonglong), ("virtual_avail", ctypes.c_ulonglong),
+                            ("extended", ctypes.c_ulonglong)]
+            status = _Status()
+            status.length = ctypes.sizeof(_Status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return int(status.total)
+            return None
+        return int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
+    except (AttributeError, OSError, ValueError):
+        return None
 
 
 def main() -> None:

@@ -95,7 +95,8 @@ def load_scene_context(args: argparse.Namespace, prepared: ColmapDataset | None 
         height=height,
         camera_count=camera_count,
         initial_gaussian_count=initial_count,
-        extent=colmap_scene.scene_extent,
+        extent=(float(args.scene_extent) if getattr(args, "scene_extent", 0.0) > 0
+                else colmap_scene.scene_extent),
         train_indices=train_indices,
         test_indices=test_indices,
         holdout_stride=stride,

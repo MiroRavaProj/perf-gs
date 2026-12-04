@@ -570,8 +570,19 @@ class TrainingHub:
             width=int(getattr(first, "width", 0) or 0),
             height=int(getattr(first, "height", 0) or 0),
             points=int(shown), scene_dir=info.scene_dir or scene_dir))
+        setup = getattr(state, "setup", None)
+        hint = ""
+        if setup is not None:
+            from trainer.frontend.settings import LARGE, SCENE_SIZE, SceneScale
+            scale = SceneScale(images=len(dataset.images), points=int(shown))
+            setup.set_scene(scale)
+            summary = setup.scale_summary()
+            if summary:
+                state.log(f"[preset] {summary}")
+            if scale.large and setup.get(SCENE_SIZE) != LARGE:
+                hint = " - large dataset: try Scene size > Large scene"
         state.result_initialized(int(shown))
-        state.notify(f"{info.kind_label} loaded - {len(dataset.images)} images", OK)
+        state.notify(f"{info.kind_label} loaded - {len(dataset.images)} images{hint}", OK)
         state.log(f"previewing {shown:,} SfM points from {len(dataset.images)} "
                   f"cameras - press Train to start")
         print(f"[hub] previewing {shown:,} initial points from {scene_dir} "

@@ -118,6 +118,176 @@ PRESETS: dict[str, dict[str, Any]] = {
 }
 PRESETS["quality+"] = {**PRESETS["quality"], "iters": 0}
 
+SCENE_SIZE = "scene_size"
+STANDARD, LARGE = "standard", "large"
+SCENE_SIZES = (STANDARD, LARGE)
+SCENE_SIZE_NOTES: dict[str, str] = {
+    STANDARD: "The original presets, tuned and benchmarked on Mip-NeRF 360-sized captures "
+              "(objects and rooms, ~100-300 photos).",
+    LARGE: "Presets paced to the dataset for large captures (drone surveys, sites, 300+ photos): "
+           "more steps, a longer densification window and a larger splat budget.",
+}
+REFERENCE_POINTS = 200_000
+LARGE_SCENE_IMAGES = 320
+DENSIFY_END_FRACTION = 0.6
+RESET_FRACTION = 0.15
+
+
+@dataclass(frozen=True)
+class ScaleProfile:
+    """How far one preset grows with the scene."""
+
+    reference_images: int
+    max_iters: int
+    splat_cap: int
+    content_power: float
+    max_content: float
+    half_res: bool = False
+
+
+SCALE_PROFILES: dict[str, ScaleProfile] = {
+    "ultrafast": ScaleProfile(180, 6_000, 3_000_000, 0.70, 6.0),
+    "balanced": ScaleProfile(100, 10_000, 6_000_000, 0.90, 8.0),
+    "quality": ScaleProfile(100, 20_000, 15_000_000, 1.00, 10.0, half_res=True),
+    "quality+": ScaleProfile(100, 20_000, 25_000_000, 1.00, 12.0, half_res=True),
+}
+
+
+def scale_profile(preset: str) -> ScaleProfile:
+    return SCALE_PROFILES.get(preset, SCALE_PROFILES["balanced"])
+
+
+@dataclass(frozen=True)
+class SceneScale:
+    """The dataset figures the presets are scaled by."""
+
+    images: int = 0
+    points: int = 0
+
+    @property
+    def known(self) -> bool:
+        return self.images > 0
+
+    @property
+    def large(self) -> bool:
+        """Bigger than the captures the standard presets were tuned on."""
+        return self.known and self.images > LARGE_SCENE_IMAGES
+
+    def time(self, preset: str = "balanced", base_iters: int = 0) -> float:
+        """Steps multiplier: about the reference scene's passes over every photo, up to the
+        preset's step ceiling."""
+        if not self.known:
+            return 1.0
+        p = scale_profile(preset)
+        ceiling = p.max_iters / base_iters if base_iters > 0 else float("inf")
+        return max(1.0, min(ceiling, self.images / p.reference_images))
+
+    def content(self, preset: str = "balanced") -> float:
+        """Splat-budget multiplier: more photos and more SfM points hold more detail."""
+        if not self.known:
+            return 1.0
+        p = scale_profile(preset)
+        raw = max(self.images / p.reference_images, self.points / REFERENCE_POINTS)
+        return min(p.max_content, max(1.0, raw)) ** p.content_power
+
+    def downsample(self, preset: str, current: int) -> int:
+        """The training resolution the preset wants: half-res photos for the quality tiers on
+        large scenes, otherwise ``current``."""
+        if scale_profile(preset).half_res and self.known and current > 2:
+            return 2
+        return current
+
+
+def _round_to(value: float, step: int) -> int:
+    return int(max(step, round(value / step) * step))
+
+
+def _base_iters(values: dict[str, Any], preset: str) -> int:
+    iters = int(values.get("iters", 0) or 0)
+    if iters <= 0:
+        from trainer.config.config import QUALITY_STEPS
+        iters = QUALITY_STEPS
+    return iters
+
+
+def scale_for_scene(values: dict[str, Any], scene: SceneScale,
+                    preset: str = "balanced") -> dict[str, Any]:
+    """The scene-sized version of the schedule / budget settings in ``values`` (others untouched)."""
+    if not scene.known:
+        return dict(values)
+    p = scale_profile(preset)
+    t = scene.time(preset, _base_iters(values, preset))
+    c = scene.content(preset)
+    out = dict(values)
+
+    def steps(dest: str, factor: float, step: int = 50) -> None:
+        if dest in out and int(out[dest]) > 0:
+            out[dest] = _round_to(int(out[dest]) * factor, step)
+
+    steps("iters", t, 100)
+    if t > 1.0:
+        horizon = int(out["iters"]) if int(out.get("iters", 0) or 0) > 0 else \
+            _round_to(_base_iters(values, preset) * t, 100)
+        steps("densify_from", t ** 0.5, 10)
+        if "densify_to" in out:
+            out["densify_to"] = max(int(values["densify_to"]),
+                                    _round_to(DENSIFY_END_FRACTION * horizon, 50))
+        if "reset_every" in out and int(out["reset_every"]) > 0:
+            out["reset_every"] = max(int(values["reset_every"]), _round_to(RESET_FRACTION * horizon, 50))
+        steps("prune_blend_from", t, 50)
+        steps("extinction_hardness_warmup", t, 50)
+        steps("stbn_warmup_iters", t, 50)
+        steps("sh_band_interval", t, 50)
+    if "prune_blend_weight" in out:
+        out["prune_blend_weight"] = 0.0
+    if "max_splats" in out and c > 1.0:
+        base = int(values["max_splats"])
+        cap = max(base, p.splat_cap)
+        budget = max(base * c, min(3 * scene.points, cap))
+        out["max_splats"] = _round_to(min(max(budget, base), cap), 50_000)
+    return out
+
+
+SCALED_SETTINGS = ("iters", "densify_from", "densify_to", "reset_every",
+                   "prune_blend_from", "extinction_hardness_warmup", "stbn_warmup_iters",
+                   "sh_band_interval", "max_splats", "prune_blend_weight")
+
+
+def scale_summary(scene: SceneScale, enabled: bool = True, preset: str = "balanced") -> str:
+    """One line for the panel: what the Large scene preset was sized to (or a hint)."""
+    if not scene.known:
+        return ""
+    figures = f"{scene.images:,} photos, {scene.points / 1e6:.2f}M points" if scene.points else f"{scene.images:,} photos"
+    if not enabled:
+        if scene.large:
+            return f"Large dataset ({figures}): consider the Large scene presets"
+        return f"Standard presets ({figures})"
+    base = preset_values(preset)
+    scaled = scale_for_scene({d: base.get(d, SETTINGS_MAP[d].default) for d in SCALED_SETTINGS},
+                             scene, preset)
+    steps = f"{int(scaled['iters']):,} steps" if int(scaled["iters"]) > 0 else "until converged"
+    res = " at half resolution" if scene.downsample(preset, 4) == 2 else ""
+    return f"Sized for {figures}: {steps}, up to {int(scaled['max_splats']) / 1e6:.1f}M splats{res}"
+
+
+def apply_scene_scale(args: Any, scene: SceneScale) -> list[str]:
+    """CLI path for --scene-size large: size every setting still at its preset value; flags win."""
+    if getattr(args, SCENE_SIZE, STANDARD) != LARGE or not scene.known:
+        return []
+    preset = getattr(args, PRESET, "balanced")
+    base = preset_values(preset)
+    base = {dest: base.get(dest, SETTINGS_MAP[dest].default) for dest in SCALED_SETTINGS}
+    scaled = scale_for_scene(base, scene, preset)
+    changes: list[str] = []
+    for dest in SCALED_SETTINGS:
+        current = getattr(args, dest, None)
+        if current is None or current != base[dest] or scaled[dest] == current:
+            continue
+        setattr(args, dest, scaled[dest])
+        changes.append(f"{dest}: {SETTINGS_MAP[dest].display(current)} -> "
+                       f"{SETTINGS_MAP[dest].display(scaled[dest])}")
+    return changes
+
 
 SETTINGS: tuple[Setting, ...] = (
     Setting(PRESET, "preset", "perf", str, default="balanced", choices=tuple(PRESETS),
@@ -129,6 +299,14 @@ SETTINGS: tuple[Setting, ...] = (
     Setting("iters", "iterations", "schedule", int, default=3000,
             about="Training steps. For Quality+, 0 trains until convergence and a positive value caps the run.",
             minimum=0, maximum=200_000, speed=25),
+    Setting(SCENE_SIZE, "scene size", "perf", str, default=STANDARD, choices=SCENE_SIZES,
+            about="Standard: the original presets, tuned on Mip-NeRF 360-sized captures. "
+                  "Large scene: presets paced to the dataset (more steps, a longer densification "
+                  "window, a larger splat budget) for surveys and sites with hundreds of photos.",
+            help="preset family: standard (default; the benchmarked presets, unchanged) or large "
+                 "(steps, densification window and splat budget sized to the photo and SfM point "
+                 "counts; the quality tiers train on half-resolution photos when they fit in "
+                 "RAM). Values set explicitly are kept."),
     Setting("lr_recipe", "learning-rate recipe", "schedule", str,
             about="The short recipe cools geometry and appearance updates toward the end of training.",
             default=LearningRateRecipe.SHORT.value,
@@ -425,6 +603,7 @@ class TrainingSetup:
     def __init__(self, values: dict[str, Any] | None = None) -> None:
         self._lock = threading.Lock()
         self._values: dict[str, Any] = {s.setting_name: s.coerce(s.default) for s in SETTINGS}
+        self._scene = SceneScale()
         if values:
             for dest, value in values.items():
                 self.set(dest, value)
@@ -447,8 +626,38 @@ class TrainingSetup:
         with self._lock:
             if dest == "iters" and self._values[PRESET] != "quality+":
                 coerced = max(100, coerced)
+            previous = self._values.get(dest)
             self._values[dest] = coerced
+        if dest == SCENE_SIZE and previous is not None and previous != coerced:
+            self._rescale(self._scene, self._scene, was_on=previous == LARGE)
         return coerced
+
+
+    @property
+    def scene(self) -> SceneScale:
+        return self._scene
+
+    def _sized(self, scene: SceneScale, on: bool) -> dict[str, Any]:
+        """The preset's scene-sized values as they would read for ``scene``."""
+        base = preset_values(self.get(PRESET))
+        base = {dest: base.get(dest, SETTINGS_MAP[dest].default) for dest in SCALED_SETTINGS}
+        return scale_for_scene(base, scene, self.get(PRESET)) if on else base
+
+    def _rescale(self, old: SceneScale, new: SceneScale, *, was_on: bool) -> None:
+        """Move every scene-sized value still at its old automatic value to the new one."""
+        before = self._sized(old, was_on)
+        after = self._sized(new, self.get(SCENE_SIZE) == LARGE)
+        for dest in SCALED_SETTINGS:
+            if self.get(dest) == SETTINGS_MAP[dest].coerce(before[dest]):
+                self.set(dest, after[dest])
+
+    def set_scene(self, scene: SceneScale) -> None:
+        """A dataset was loaded: size the preset to it (values the user changed are kept)."""
+        old, self._scene = self._scene, scene
+        self._rescale(old, scene, was_on=self.get(SCENE_SIZE) == LARGE)
+
+    def scale_summary(self) -> str:
+        return scale_summary(self._scene, self.get(SCENE_SIZE) == LARGE, self.get(PRESET))
 
     def index_of(self, dest: str) -> int:
         """Combo index of a CHOICE setting's current value."""
@@ -459,7 +668,11 @@ class TrainingSetup:
         choices = SETTINGS_MAP[dest].choices
         value = self.set(dest, choices[int(index) % len(choices)])
         if dest == PRESET:
-            for key, preset_value in preset_values(value).items():
+            values = {dest: SETTINGS_MAP[dest].default for dest in SCALED_SETTINGS}
+            values |= preset_values(value)
+            if self.get(SCENE_SIZE) == LARGE:
+                values = scale_for_scene(values, self._scene, value)
+            for key, preset_value in values.items():
                 self.set(key, preset_value)
         return value
 

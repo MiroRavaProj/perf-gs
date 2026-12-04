@@ -28,6 +28,8 @@ EXPECTED_DEFAULTS = {
     "scene": "datasets/360_v2/bicycle",
     "preset": "balanced",
     "iters": 3000,
+    "scene_size": "standard",
+    "scene_extent": 0.0,
     "lr_recipe": "short",
     "stereo_init": True,
     # 0 == follow --iters (app._resolve_position_lr_max_steps). It used to be a

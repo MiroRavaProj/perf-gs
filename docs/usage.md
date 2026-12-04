@@ -59,6 +59,21 @@ Quality+ starts with the same 3,500 updates as Quality. It then keeps the splats
 
 The default `--iters 0` lets the scene determine the duration. Pass a positive `--iters` to set an upper limit. The run report distinguishes reaching the plateau from hitting this limit or being interrupted. This measures the plateau of the 4M-capacity Quality model.
 
+### Large scenes
+
+The presets above are tuned and benchmarked on Mip-NeRF 360-sized captures (about 100 to 300 photos). For drone surveys and sites with hundreds or thousands of photos, choose **Scene size > Large scene** in the hub or pass `--scene-size large`. The default, `standard`, leaves every preset unchanged.
+
+The large family paces each preset to the dataset's photo and SfM point counts:
+
+| Preset | Step ceiling | Splat budget ceiling | Training images |
+| --- | ---: | ---: | --- |
+| `ultrafast` | 6,000 | 3M | as selected |
+| `balanced` | 10,000 | 6M | as selected |
+| `quality` | 20,000 | 15M | half resolution when it fits in RAM |
+| `quality+` | until convergence | 25M | half resolution when it fits in RAM |
+
+Densification runs until 60% of the run, opacity resets every 15% of it, and the blend-weight prune floor is off, since at millions of splats it removes most of the model at once. Values set explicitly on the command line or in the hub are kept. When a dataset with more than 320 photos is opened with the standard presets, the hub suggests the large family.
+
 ### Interactive hub
 
 Launch the hub from the repository root with your trainer environment active. It starts empty. To open a known scene immediately, add `--scene PATH`.
