@@ -55,8 +55,21 @@ To the best of our knowledge (as of November 2026), PERF-GS is the fastest open-
 4. **Train & export:** Click **Open dataset folder...** (for raw photos, click **Install reconstruction tools** → **Reconstruct to COLMAP**), click **Start Training**, then **Export PLY...**.
 
 <p align="center">
-  <a href="assets/train_hub.png"><img src="assets/train_hub.png" width="49%" alt="Train scene in the hub after 3,000 steps, with the Export PLY button visible"></a>
-  <a href="assets/room_hub.png"><img src="assets/room_hub.png" width="49%" alt="Room scene in the hub before training, with the Balanced preset selected"></a>
+  <a href="assets/studio-loaded.webp"><img src="assets/studio-loaded.webp" width="49%" alt="Garden scene open in the hub before training, with the scene size, Balanced preset and Start training button"></a>
+  <a href="assets/studio-trained.webp"><img src="assets/studio-trained.webp" width="49%" alt="Garden scene in the hub after 3,000 Balanced steps, with the Export PLY button and the studio tool sections"></a>
+</p>
+
+The hub keeps each session as a `.perfgs` project (autosaved under `outputs/projects` until you save it elsewhere) and adds tools for working with the trained model:
+
+- **Measure:** points, distances, polylines, areas, height differences, volumes and sections, picked on the splats, with labels in 3D, notes and CSV or GeoJSON export. Calibrate one known distance to read metres.
+- **Clip box:** hide everything outside a rotatable box, edited with handles in the view and on the map, and optionally crop the exported `.ply` to it.
+- **Photos, saved views, georeference & map:** jump to any training photo, store camera views, and see the cameras on a top-down map, in the survey CRS for geo-referenced COLMAP scenes.
+- **Export & compare:** orthophoto and elevation GeoTIFFs, a tour video through saved views, and a before/after comparison with another model.
+
+<p align="center">
+  <a href="assets/studio-measure.webp"><img src="assets/studio-measure.webp" width="32%" alt="Distance, area and height measurements on the Garden model"></a>
+  <a href="assets/studio-clip.webp"><img src="assets/studio-clip.webp" width="32%" alt="Clip box around the Garden table, with its handles on the map"></a>
+  <a href="assets/studio-tools.webp"><img src="assets/studio-tools.webp" width="32%" alt="Export and compare section with orthophoto, tour video and before/after options"></a>
 </p>
 
 <details>
