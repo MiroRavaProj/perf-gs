@@ -11,13 +11,13 @@ worst early in a run when a training step is cheapest.
 While training competes for the queue, the viewer paces frame presentation
 (including UI-only frames) and can reuse the previous scene texture:
 
-  * parked on a test camera -> only when new gaussians arrive (the view cannot
-    move: navigating calls ``_CameraRig.leave``),
-  * free-fly              -> capped at TRAINING_SCENE_FPS,
-  * not training          -> uncapped.
+  * nothing changed        -> never: the cached frame is re-presented for free,
+  * new data / snap / resize (the dirty Event) -> at once,
+  * the camera is moving   -> every frame, capped at TRAINING_SCENE_FPS while
+    the optimizer shares the GPU (uncapped when not training or paused).
 
 These tests drive the policy directly rather than through a window, so they run
-without a GPU: the method reads only the training flag, the rig's parked index,
+without a GPU: the method reads only the training flag, the camera-motion flag,
 the dirty Event and a clock it is handed.
 """
 
@@ -33,12 +33,14 @@ class _Rig:
         self.index = index          # -1 == free-fly, >= 0 == parked
 
 
-def _viewer(*, training: bool, parked: bool, dirty: bool = False) -> Viewer:
+def _viewer(*, training: bool, parked: bool, dirty: bool = False,
+            moving: bool | None = None) -> Viewer:
     """A Viewer shell carrying only what ``_scene_due`` reads. Constructing a real
     one needs a device, a window and a font atlas; the policy needs none of it."""
     viewer = object.__new__(Viewer)
     viewer._training_active = training
     viewer._rig = _Rig(0 if parked else -1)
+    viewer._camera_moving = (not parked) if moving is None else moving
     viewer._scene_dirty = threading.Event()
     if dirty:
         viewer._scene_dirty.set()
@@ -71,8 +73,19 @@ def test_not_training_is_never_throttled() -> None:
     viewer = _viewer(training=False, parked=False)
     assert viewer._scene_due(0.0)
     assert viewer._scene_due(0.001)       # back to back, still allowed
-    parked = _viewer(training=False, parked=True)
-    assert parked._scene_due(0.001)       # parked does not gate it either
+    parked = _viewer(training=False, parked=True, dirty=True)
+    assert parked._scene_due(0.001)
+
+
+def test_a_still_camera_reuses_the_cached_frame() -> None:
+    """Nothing moved and nothing new arrived: re-presenting the last frame is free,
+    re-rasterizing it would only burn GPU time (and, while training, it/s)."""
+    for training in (False, True):
+        viewer = _viewer(training=training, parked=False, moving=False)
+        assert not viewer._scene_due(0.0)
+        assert not viewer._scene_due(60.0)
+        viewer._camera_moving = True
+        assert viewer._scene_due(60.0)
 
 
 def test_free_fly_while_training_is_capped_at_the_frame_budget() -> None:
@@ -130,7 +143,8 @@ def test_leaving_a_parked_camera_restores_the_free_fly_cap() -> None:
     viewer._last_scene_s = 0.0
     assert not viewer._scene_due(1.0)
 
-    viewer._rig.index = -1                # _CameraRig.leave()
+    viewer._rig.index = -1
+    viewer._camera_moving = True
     assert viewer._scene_due(1.0)
 
 

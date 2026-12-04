@@ -156,7 +156,16 @@ class TrainingApplication:
 
     def prepare_run(self, scene_dir, prepared=None) -> None:
         """Prepare scene, pipeline, textures, profiler and services for one run."""
+        self.prepare_scene_data(scene_dir, prepared)
+        self.prepare_gpu()
+
+    def prepare_scene_data(self, scene_dir, prepared=None) -> None:
+        """The CPU half of :meth:`prepare_run` (COLMAP, photo decoding): no GPU queue use, so
+        the hub runs it while the viewer keeps drawing."""
         self._prepare_scene(scene_dir, prepared)
+
+    def prepare_gpu(self) -> None:
+        """The GPU half of :meth:`prepare_run` (pipeline, uploads, viewer, services)."""
         self._create_pipeline_for_scene(self._sceneContext)
         self._prepare_textures()
         if self.viewer is None:

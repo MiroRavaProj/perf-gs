@@ -118,6 +118,13 @@ PRESETS: dict[str, dict[str, Any]] = {
 }
 PRESETS["quality+"] = {**PRESETS["quality"], "iters": 0}
 
+PRESET_NOTES: dict[str, str] = {
+    "ultrafast": "Fastest preview: fewer pixels per step and a small model.",
+    "balanced": "Best accuracy per minute. Large scene: up to 10k steps, 6M splats.",
+    "quality": "Sharper fine detail for ~1.5x the time. Large scene: half-res photos, 15M splats.",
+    "quality+": "Quality, trained until it stops improving. Large scene: up to 25M splats.",
+}
+
 SCENE_SIZE = "scene_size"
 STANDARD, LARGE = "standard", "large"
 SCENE_SIZES = (STANDARD, LARGE)
@@ -679,6 +686,23 @@ class TrainingSetup:
     def values(self) -> dict[str, Any]:
         with self._lock:
             return dict(self._values)
+
+    def restore(self, values: dict[str, Any]) -> list[str]:
+        """Put back saved values verbatim (a project's settings), skipping unknown or invalid ones.
+
+        No preset or scene rescaling runs: the saved numbers are what the user had."""
+        skipped = []
+        with self._lock:
+            for dest, value in values.items():
+                setting = SETTINGS_MAP.get(dest)
+                if setting is None:
+                    skipped.append(dest)
+                    continue
+                try:
+                    self._values[dest] = setting.coerce(value)
+                except (TypeError, ValueError):
+                    skipped.append(dest)
+        return skipped
 
     def apply_to(self, args: Any) -> list[str]:
         changes: list[str] = []

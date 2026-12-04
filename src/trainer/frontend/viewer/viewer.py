@@ -1,14 +1,25 @@
 # Copyright (c) 2026 Electronic Arts Inc. All rights reserved.
 
-"""Interactive in-process viewer sharing the trainer's GPU device and queue."""
+"""Interactive in-process viewer sharing the trainer's GPU device and queue.
+
+Frame anatomy (main thread):
+
+1. input events only *accumulate* navigation (cheap); the rig eases it into the camera,
+2. the UI is laid out, which also decides the 3D viewport rect,
+3. the scene is re-rasterized only when something changed (camera, data, viewport, quality),
+   at an adaptive resolution while the camera moves, and at full quality once it stops,
+4. a compute pass scales the rendered sub-rect into the viewport over the background,
+5. the UI is drawn on top and the frame is presented.
+"""
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import queue
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -16,12 +27,28 @@ import slangpy as spy
 
 from trainer.backend.compute.device import SHADERS_DIR
 from trainer.backend.compute.gpu import GpuRuntime
-from trainer.backend.render.pipeline import TrainingPipeline
+from trainer.backend.compute.kernels import KernelLibrary
+from trainer.backend.render.pipeline import TrainingPipeline, default_sort_pairs
 from trainer.config.config import AppearanceConfig, RasterConfig
-from trainer.data.dataset import Camera
 from trainer.frontend.reporting.error_log import report_exception
+from trainer.frontend.viewer.camera import (  # noqa: F401 - re-exported for callers and tests
+    MOVE_TAGS,
+    NAV_LOOK,
+    NAV_NONE,
+    NAV_ORBIT,
+    NAV_PAN,
+    ROLL_SPEED_DEG_S,
+    CameraRig,
+    FlyCamera,
+    _build_proj_matrix,
+    _build_view_matrix,
+    _fovy_from_proj,
+)
 from trainer.frontend.viewer.session import ERROR, MODE_HUB, Session
-from trainer.frontend.viewer.ui import InputMap, Panel
+from trainer.frontend.viewer.workspace import Workspace
+from trainer.frontend.viewer.ui import InputMap, Panel, Rect
+from trainer.frontend.viewer.ui import studio
+from trainer.frontend.viewer.ui.scale import display_scale
 from trainer.frontend.viewer.ui.sections import (
     Actions,
     CameraControls,
@@ -39,45 +66,14 @@ from trainer.frontend.viewer.ui.sections import (
 if TYPE_CHECKING:
     from trainer.frontend.scene import CameraSet
 
-# No-scene backdrop, written straight into the non-sRGB present format, so already display-encoded.
-BACKDROP = spy.float4(0.055, 0.065, 0.080, 1.0)
+_CameraRig = CameraRig
 
-
-def _build_view_matrix(eye: np.ndarray, forward: np.ndarray, up: np.ndarray) -> np.ndarray:
-    f = forward / np.linalg.norm(forward)
-    r = np.cross(up, f)
-    r = r / np.linalg.norm(r)
-    u = np.cross(f, r)
-    M = np.eye(4, dtype=np.float32)
-    M[0, :3] = r
-    M[1, :3] = u
-    M[2, :3] = f
-    M[0, 3] = -np.dot(r, eye)
-    M[1, 3] = -np.dot(u, eye)
-    M[2, 3] = -np.dot(f, eye)
-    return M
-
-
-def _build_proj_matrix(fovy_deg: float, aspect: float,
-                       z_near: float = 0.01, z_far: float = 100.0) -> np.ndarray:
-    fovy = math.radians(fovy_deg)
-    fy = 1.0 / math.tan(fovy * 0.5)
-    fx = fy / aspect
-    M = np.zeros((4, 4), dtype=np.float32)
-    M[0, 0] = fx
-    M[1, 1] = fy
-    M[2, 2] = z_far / (z_far - z_near)
-    M[2, 3] = -z_far * z_near / (z_far - z_near)
-    M[3, 2] = 1.0
-    return M
-
-
-def _fovy_from_proj(proj: np.ndarray) -> float | None:
-    """Vertical FOV (degrees) from the ``cot(fovy/2)`` (1,1) projection entry, or None if degenerate."""
-    m11 = float(proj[1, 1])
-    if m11 <= 1e-6:
-        return None
-    return math.degrees(2.0 * math.atan(1.0 / m11))
+TRAINING_SCENE_FPS = 30.0
+TRAINING_UI_FPS = 30.0
+RENDER_ALLOC_STEP = 128
+ADAPTIVE_MIN = 0.35
+PIVOT_FADE_S = 0.6
+DOUBLE_CLICK_S = 0.35
 
 
 def _copy_splats(encoder, src, dst, count: int, capacity: int) -> None:
@@ -127,253 +123,8 @@ def _linear_present_format(surface: spy.Surface) -> spy.Format:
     return preferred
 
 
-class FlyCamera:
-
-    def __init__(self, eye=None, yaw=0.0, pitch=0.0, roll=0.0, speed=1.0):
-        self.eye = np.array(eye if eye is not None else [0.0, 0.0, -2.0], dtype=np.float64)
-        self.speed = speed
-        self.sensitivity = 0.2
-        self._set_basis_from_euler(yaw, pitch, roll)
-        # Roll-free mouse-look reference: yaw rotates about it and right stays perpendicular; not world +Y.
-        self._ref_up = self._up.copy()
-
-    def _set_basis_from_euler(self, yaw: float, pitch: float, roll: float) -> None:
-        """Seed the (right, up, forward) basis from Euler angles in the world-up (+Y) convention."""
-        yaw_r = math.radians(yaw)
-        pitch_r = math.radians(pitch)
-        f = np.array([
-            math.cos(pitch_r) * math.sin(yaw_r),
-            -math.sin(pitch_r),
-            math.cos(pitch_r) * math.cos(yaw_r),
-        ], dtype=np.float64)
-        world_up = np.array([0.0, 1.0, 0.0])
-        r0 = np.cross(world_up, f)
-        n = np.linalg.norm(r0)
-        # Near-vertical forward leaves right ill-defined; fall back to +X so the basis stays finite.
-        r0 = r0 / n if n > 1e-8 else np.array([1.0, 0.0, 0.0])
-        u0 = np.cross(f, r0)
-        a = math.radians(roll)
-        self._fwd = f
-        self._right = math.cos(a) * r0 + math.sin(a) * u0
-        self._up = math.cos(a) * u0 - math.sin(a) * r0
-        self._orthonormalize()
-
-    def _orthonormalize(self) -> None:
-        """Re-orthonormalize the basis (right x up = forward) from forward + right, removing float drift."""
-        f = self._fwd / (np.linalg.norm(self._fwd) + 1e-12)
-        r = self._right - f * np.dot(self._right, f)
-        r = r / (np.linalg.norm(r) + 1e-12)
-        u = np.cross(f, r)          # right x up = forward  ->  up = forward x right
-        self._fwd, self._right, self._up = f, r, u
-
-    def _rebuild_from_ref(self) -> None:
-        """Rebuild (right, up) from forward, keeping right perpendicular to ``_ref_up`` (all roll lives there)."""
-        f = self._fwd / (np.linalg.norm(self._fwd) + 1e-12)
-        r = np.cross(self._ref_up, f)
-        n = np.linalg.norm(r)
-        if n < 1e-6:
-            # forward ~parallel to ref_up: keep previous right, projected off f.
-            r = self._right - f * np.dot(self._right, f)
-            n = np.linalg.norm(r)
-            if n < 1e-6:
-                r = np.array([1.0, 0.0, 0.0]) - f * float(f[0])
-                n = np.linalg.norm(r)
-        r = r / (n + 1e-12)
-        self._fwd, self._right, self._up = f, r, np.cross(f, r)
-
-    @staticmethod
-    def _rotate_about(v: np.ndarray, axis: np.ndarray, angle: float) -> np.ndarray:
-        """Rodrigues rotation of ``v`` about unit ``axis`` by ``angle`` (rad)."""
-        c, s = math.cos(angle), math.sin(angle)
-        return v * c + np.cross(axis, v) * s + axis * np.dot(axis, v) * (1.0 - c)
-
-    @property
-    def forward(self) -> np.ndarray:
-        return self._fwd
-
-    @property
-    def right(self) -> np.ndarray:
-        return self._right
-
-    @property
-    def up(self) -> np.ndarray:
-        return self._up
-
-    def roll_by(self, degrees: float) -> None:
-        ref = self._rotate_about(self._ref_up, self._fwd, math.radians(degrees))
-        self._ref_up = ref / (np.linalg.norm(ref) + 1e-12)
-        self._rebuild_from_ref()
-
-    def set_ref_up_to_current(self) -> None:
-        self._ref_up = self._up / (np.linalg.norm(self._up) + 1e-12)
-
-    def move(self, keys: set, dt: float):
-        vel = self.speed * dt
-        if "w" in keys:
-            self.eye += self._fwd * vel
-        if "s" in keys:
-            self.eye -= self._fwd * vel
-        if "a" in keys:
-            self.eye -= self._right * vel
-        if "d" in keys:
-            self.eye += self._right * vel
-        # Q/E translate along the current (roll-aware) up, so they track roll.
-        if "q" in keys:
-            self.eye += self._up * vel
-        if "e" in keys:
-            self.eye -= self._up * vel
-
-    def adjust_speed(self, steps: float) -> None:
-        if steps:
-            self.speed *= 1.25 ** steps
-            self.speed = float(max(1e-3, min(self.speed, 1e5)))
-
-    def rotate(self, dx: float, dy: float):
-        yaw = math.radians(dx * self.sensitivity)     # drag-right -> look right
-        pitch = math.radians(-dy * self.sensitivity)  # drag-up -> look up
-        f = self._rotate_about(self._fwd, self._ref_up, yaw)
-        r = np.cross(self._ref_up, f)
-        n = np.linalg.norm(r)
-        r = r / n if n > 1e-6 else self._right
-        f_pitched = self._rotate_about(f, r, pitch)
-        # Stop pitch from crossing the ref_up pole (keeps right well-defined).
-        if np.linalg.norm(np.cross(self._ref_up, f_pitched)) > math.sin(math.radians(0.5)):
-            f = f_pitched
-        self._fwd = f
-        self._rebuild_from_ref()
-
-    def set_from_view_matrix(self, view: np.ndarray) -> None:
-        view = np.asarray(view, dtype=np.float64)
-        R = view[:3, :3]
-        t = view[:3, 3]
-        self.eye = (-R.T @ t).astype(np.float64)
-        self._right = R[0].astype(np.float64)
-        self._up = R[1].astype(np.float64)
-        self._fwd = R[2].astype(np.float64)
-        self._orthonormalize()
-        self._ref_up = self._up.copy()
-
-    def get_camera(self, width: int, height: int, fovy: float = 45.0,
-                   aspect: float | None = None) -> Camera:
-        view = _build_view_matrix(
-            self.eye.astype(np.float32),
-            self._fwd.astype(np.float32),
-            self._up.astype(np.float32),
-        )
-        proj = _build_proj_matrix(fovy, aspect if aspect is not None else width / height)
-        return Camera(view_matrix=view, proj_matrix=proj, image_size=(width, height))
-
-
-#: Key tags whose motion drops the "parked on a dataset camera" state.
-MOVE_TAGS = frozenset({"w", "a", "s", "d", "q", "e", "r", "t"})
-ROLL_SPEED_DEG_S = 60.0
-TRAINING_SCENE_FPS = 15.0
-
-
-class _CameraRig:
-
-    def __init__(self, *, fovy: float, render_size: tuple[int, int],
-                 camera_sets: Sequence[CameraSet] = (),
-                 on_change: Callable[[], None] | None = None) -> None:
-        self.cam = FlyCamera()
-        self.fovy = float(fovy)
-        self._render_size = render_size
-        self.sets: tuple[CameraSet, ...] = tuple(camera_sets)
-        self.set_index = 0              # the set the dropdown and C/V cycle through
-        self.index = -1                 # -1 == free-fly
-        self.exact: Camera | None = None  # rendered verbatim while parked
-        # Parked + training re-renders only on demand, so an unannounced snap would leave the old camera up.
-        self._on_change = on_change or (lambda: None)
-
-    @property
-    def cameras(self) -> Sequence[tuple[str, Camera]]:
-        return self.sets[self.set_index].cameras if self.sets else ()
-
-    @property
-    def set_label(self) -> str:
-        return self.sets[self.set_index].label if self.sets else ""
-
-    def set_names(self) -> list[str]:
-        return [f"{s.label}  ({len(s.cameras)})" for s in self.sets]
-
-    def select_set(self, set_index: int) -> None:
-        """List another set; the view stays where it is, in free-fly."""
-        if set_index != self.set_index:
-            self.set_index = set_index
-            self.snap_to(-1)
-
-    def names(self) -> list[str]:
-        return ["Free-fly"] + [f"{i + 1:02d}  {name}"
-                               for i, (name, _) in enumerate(self.cameras)]
-
-    def selection(self) -> int:
-        """Dropdown index: 0 == free-fly, k == camera k-1 of the listed set."""
-        return self.index + 1
-
-    def label(self) -> str:
-        if self.index < 0 or not self.cameras:
-            return "free-fly"
-        name, _ = self.cameras[self.index]
-        exact = "exact proj" if self.exact is not None else "fly proj"
-        return (f"{self.set_label} cam {self.index + 1}/{len(self.cameras)}  "
-                f"{name}  ({exact})")
-
-    def set_camera_sets(self, camera_sets: Sequence[CameraSet], snap: bool = False) -> None:
-        """Replace the sets, keeping the chosen one listed."""
-        self.sets = tuple(camera_sets)
-        self.set_index = min(self.set_index, max(len(self.sets) - 1, 0))
-        self.snap_to(0 if snap and self.cameras else -1)
-
-    def snap_to(self, index: int) -> None:
-        """Park on camera ``index`` of the listed set (-1 => free-fly)."""
-        if index < 0 or not self.cameras:
-            self.index, self.exact = -1, None
-            self._on_change()
-            return
-        index %= len(self.cameras)
-        name, target = self.cameras[index]
-        self.cam.set_from_view_matrix(target.view_matrix)  # WASD continues here
-        fovy = _fovy_from_proj(target.proj_matrix)
-        if fovy is not None:
-            self.fovy = fovy
-        self.index = index
-        self.exact = (target if tuple(target.image_size) == self._render_size
-                      else None)
-        self._on_change()
-        print(f"[Viewer] snapped to {self.set_label} cam {index + 1}/{len(self.cameras)} "
-              f"({name}), exact_proj={self.exact is not None}, "
-              f"fovy={self.fovy:.1f} deg")
-
-    def step(self, delta: int) -> None:
-        if not self.cameras:
-            print("[Viewer] no cameras in the listed set to snap to")
-            return
-        self.snap_to((self.index + delta) % len(self.cameras))
-
-    def leave(self) -> None:
-        """Manual navigation drops the parked state (keeps the current pose)."""
-        if self.index != -1:
-            self.snap_to(-1)
-
-    def advance(self, held: set[str], dt: float) -> None:
-        """Apply one frame of held-key motion (move + roll)."""
-        self.cam.move(held, dt)
-        if "r" in held:
-            self.cam.roll_by(+ROLL_SPEED_DEG_S * dt)
-        if "t" in held:
-            self.cam.roll_by(-ROLL_SPEED_DEG_S * dt)
-        if held & MOVE_TAGS:
-            self.leave()
-
-    def camera(self, width: int, height: int, aspect: float) -> Camera:
-        if self.exact is not None:
-            return self.exact
-        return self.cam.get_camera(width, height, self.fovy, aspect=aspect)
-
-    def current_name(self) -> str:
-        if self.index < 0 or not self.cameras:
-            return "(free-fly)"
-        return self.cameras[self.index][0]
+def _round_up(value: int, step: int) -> int:
+    return ((int(value) + step - 1) // step) * step
 
 
 class _ShaderWatcher:
@@ -382,10 +133,12 @@ class _ShaderWatcher:
     DEBOUNCE_S = 0.4
     POLL_INTERVAL = 0.5
 
-    def __init__(self, device: spy.Device, pipeline: TrainingPipeline, runtime: GpuRuntime):
+    def __init__(self, device: spy.Device, pipeline: TrainingPipeline, runtime: GpuRuntime,
+                 on_reload=None):
         self._device = device
         self._pipeline = pipeline
         self._runtime = runtime
+        self._on_reload = on_reload or (lambda: None)
         self._mtimes: dict[str, float] = {}
         self._last_poll = 0.0
         self._change_at: float | None = None
@@ -425,6 +178,96 @@ class _ShaderWatcher:
                 print("[Viewer] shaders reloaded")
             except Exception as e:
                 report_exception("[Viewer] on_hot_reload failed", e)
+            self._on_reload()
+
+
+class _Presenter:
+    """Scales the rendered sub-rect into the viewport and fills the background (one compute pass)."""
+
+    def __init__(self, device: spy.Device, session: spy.SlangSession) -> None:
+        self._device = device
+        self._kernel = KernelLibrary(device, session).kernel("viewer/present.slang", "presentViewport")
+        self.texture: spy.Texture | None = None
+        self._size = (0, 0)
+
+    def ensure(self, width: int, height: int) -> spy.Texture:
+        width, height = max(1, int(width)), max(1, int(height))
+        if self.texture is None or self._size != (width, height):
+            self.texture = self._device.create_texture(
+                format=spy.Format.rgba8_unorm, width=width, height=height,
+                usage=(spy.TextureUsage.unordered_access | spy.TextureUsage.shader_resource
+                       | spy.TextureUsage.copy_source),
+                label="viewer_present")
+            self._size = (width, height)
+        return self.texture
+
+    def record(self, encoder: spy.CommandEncoder, *, source: spy.Texture, src_size: tuple[int, int],
+               viewport: Rect, has_scene: bool, background: int,
+               compare: spy.Texture | None = None, compare_size: tuple[int, int] = (1, 1),
+               compare_split: float = -1.0) -> spy.Texture:
+        w, h = self._size
+        top, bottom, vignette = studio.background_colors(background)
+        self._kernel.dispatch(
+            thread_count=[w, h, 1], command_encoder=encoder,
+            output_image=source, present_image=self.texture,
+            compare_image=compare if compare is not None else source,
+            compare_split=float(compare_split if compare is not None else -1.0),
+            compare_size=spy.uint2(max(1, compare_size[0]), max(1, compare_size[1])),
+            dst_size=spy.uint2(w, h),
+            viewport=spy.int4(int(round(viewport.x)), int(round(viewport.y)),
+                              max(1, int(round(viewport.w))), max(1, int(round(viewport.h)))),
+            src_size=spy.uint2(max(1, src_size[0]), max(1, src_size[1])),
+            has_scene=1 if has_scene else 0,
+            bg_top=spy.float3(*top), bg_bottom=spy.float3(*bottom),
+            chrome=spy.float3(*studio.CHROME), vignette=float(vignette))
+        return self.texture
+
+
+MAX_VIEWER_SORT_PAIRS = 150_000_000
+PAIR_BYTES = 88
+PAIR_VRAM_SHARE = 0.15
+
+
+class ViewerMemoryError(RuntimeError):
+    """A viewer re-allocation would not fit in the free VRAM.
+
+    Vulkan allocation failures abort the process inside the GPU library (they cannot be
+    caught), so every growth is checked against the measured budget first."""
+
+
+MAX_FRAME_FAILURES = 5
+
+LOD_MIN_SPLATS = 2_000_000
+
+
+def lod_order(data: dict) -> dict:
+    """``data`` with its splats sorted most visible first (opacity x projected footprint), so
+    any prefix of the buffer is a sensible coarse model (the viewer's level of detail)."""
+    means = np.asarray(data["means"])
+    n = len(means)
+    if n < 2:
+        return data
+    op = np.asarray(data["opacities"], dtype=np.float64).reshape(-1)
+    ls = np.sort(np.asarray(data["log_scales"], dtype=np.float64).reshape(n, 3), axis=1)
+    importance = op * np.exp(ls[:, 1] + ls[:, 2])
+    order = np.argsort(-importance, kind="stable")
+    out = dict(data)
+    for key, value in data.items():
+        if isinstance(value, np.ndarray) and value.ndim >= 1 and len(value) == n:
+            out[key] = value[order]
+    return out
+
+
+def _model_changed(viewer) -> None:
+    """The splats changed: picking re-reads them on the next click (tests drive bare shells)."""
+    workspace = getattr(viewer, "workspace", None)
+    if workspace is not None:
+        workspace.model_changed()
+
+
+def _recent_projects() -> list[str]:
+    from trainer.frontend.project import recent_projects
+    return recent_projects()
 
 
 class Viewer:
@@ -449,11 +292,20 @@ class Viewer:
         self._scene_dirty.set()
         self._last_scene_s = 0.0
         self._frame_budget_off = threading.Event()
-        self._rig = _CameraRig(fovy=fovy, render_size=(width, height),
-                               camera_sets=camera_sets,
-                               on_change=self.invalidate_scene)
+        self.view_settings = studio.ViewportSettings()
+        self._rig = CameraRig(fovy=fovy, render_size=(width, height),
+                              camera_sets=camera_sets,
+                              on_change=self.invalidate_scene)
+        self.workspace = Workspace(self._rig, read_means=self._read_means,
+                                   invalidate=self.invalidate_scene,
+                                   notify=lambda text: self.state.notify(text))
+        self._camera_moving = False
+        self._camera_signature: tuple | None = None
+        self._scene_size = (width, height)
+        self._scene_scale = 1.0
+        self._adaptive_scale = 1.0
+        self._scene_cost_ms = 0.0
 
-        import contextlib
         self.gpu_lock = gpu_lock if gpu_lock is not None else contextlib.nullcontext()
         self.runtime = GpuRuntime(device, self.gpu_lock)
         self._ui_thread_id: int | None = None
@@ -479,7 +331,13 @@ class Viewer:
             max_splats, sh_degree, mip_enabled, mip_kernel_size, max_sort_pairs)
 
         self._has_data = False
-
+        self._pair_warned = False
+        self._pair_fraction = 1.0
+        self._snapshot_warned = False
+        self._compare: TrainingPipeline | None = None
+        self._compare_data: dict | None = None
+        self.compare_label = ""
+        self._lod_ready = False
 
     def _build_view_pipeline(self, max_splats: int, sh_degree: int,
                              mip_enabled: bool, mip_kernel_size: float,
@@ -530,9 +388,153 @@ class Viewer:
         """
         with self.runtime.queue_scope():
             self.runtime.wait_for_idle()   # in-flight frames/copies still use the old buffers
-        self.max_splats = max(count, min(2 * self.max_splats, limit))
-        self._pipeline.resize(self.max_splats, self._explicit_sort_pairs)
+        splats = max(count, min(2 * self.max_splats, limit))
+        pairs = self._explicit_sort_pairs
+        if pairs is not None:
+            pairs = max(pairs, default_sort_pairs(splats, viewer_only=True))
+        if not self._fits(splats, self.width, self.height, pairs, releasing=True):
+            splats = count
+            if not self._fits(splats, self.width, self.height, pairs, releasing=True):
+                raise ViewerMemoryError(
+                    f"not enough free VRAM to display {count:,} splats")
+        self.max_splats = splats
+        self._pipeline.resize(self.max_splats, pairs)
         print(f"[Viewer] capacity grown to {self.max_splats:,} splats")
+
+    def _grow_frame(self, width: int, height: int) -> None:
+        """Re-allocate the render target for a larger maximum frame, keeping the splats."""
+        width = max(self.width, _round_up(width, RENDER_ALLOC_STEP))
+        height = max(self.height, _round_up(height, RENDER_ALLOC_STEP))
+        if not self._fits(self.max_splats, width, height, self._pipeline.max_sort_pairs):
+            raise ViewerMemoryError(f"not enough free VRAM for a {width}x{height} frame")
+        self._reallocate_keeping_splats(width, height, self._pipeline.max_sort_pairs)
+        print(f"[Viewer] render target grown to {width}x{height}")
+
+    def _free_vram(self) -> int | None:
+        """Bytes still allocatable on the GPU (a driver reserve held back), None if unknown."""
+        try:
+            from trainer.backend.memory.budget import available_bytes
+            return available_bytes(0.0, self.device.info.adapter_name)
+        except Exception:       # noqa: BLE001 - no measurement: behave as before
+            return None
+
+    def _pipeline_bytes(self, splats: int, width: int, height: int,
+                        pairs: int | None) -> int:
+        from trainer.backend.memory import buffers
+        p = self._pipeline
+        pairs = pairs or default_sort_pairs(splats, viewer_only=True)
+        return buffers.estimate_allocation_bytes(
+            p.shared_data_module, viewer_only=True, max_splats=int(splats), width=int(width),
+            height=int(height), max_sort_pairs=int(pairs), sh_rest_floats=p._sh_rest_floats)
+
+    def _fits(self, splats: int, width: int, height: int, pairs: int | None, *,
+              releasing: bool = False, free: int | None = None) -> bool:
+        """Whether a viewer pipeline of this size can be allocated now. ``releasing``: the
+        current one is freed first (:meth:`_grow`); otherwise both coexist during the copy."""
+        free = self._free_vram() if free is None else free
+        if free is None:
+            return True
+        if releasing:
+            p = self._pipeline
+            free += self._pipeline_bytes(p.max_splats, p.width, p.height, p.max_sort_pairs)
+        return self._pipeline_bytes(splats, width, height, pairs) <= free
+
+    def _pair_limit(self) -> int:
+        """Most sort pairs a re-allocation can hold: the old pipeline stays alive while the new
+        one is filled, so the whole new pipeline must fit in the free VRAM."""
+        current = self._pipeline.max_sort_pairs
+        free = self._free_vram()
+        if free is None:
+            return max(current, MAX_VIEWER_SORT_PAIRS // 2)
+        from trainer.backend.memory.budget import fit_capacity
+        return fit_capacity(MAX_VIEWER_SORT_PAIRS, free, lambda pairs: self._pipeline_bytes(
+            self.max_splats, self.width, self.height, max(1, pairs)))
+
+    def _pair_cap(self) -> int:
+        """Most sort pairs the viewer may hold: a fixed share of the GPU's memory (and what
+        fits now). Without it the buffer grew with every wider view until the VRAM was full."""
+        limit = self._pair_limit()
+        try:
+            from trainer.backend.memory.budget import query_video_memory
+            measured = query_video_memory(self.device.info.adapter_name)
+        except Exception:       # noqa: BLE001
+            measured = None
+        if measured is None:
+            return limit
+        return int(min(limit, PAIR_VRAM_SHARE * measured[0] // PAIR_BYTES))
+
+    def _check_sort_overflow(self) -> bool:
+        """Keep the last frame's tile pairs within the sort buffer; True if it must redraw.
+
+        Pairs are emitted front to back, so an overflow silently drops the *farthest*
+        splats: zooming out over a large model clipped its background. The buffer grows up to
+        :meth:`_pair_cap`; past that, a model in level-of-detail order draws only its most
+        visible splats in such views (:attr:`_pair_fraction`), so the whole scene still shows
+        and the VRAM stays bounded. Zooming back in restores every splat.
+        """
+        stats = self._pipeline.buffers.sort.stats
+        peak, overflows = (int(v) for v in stats.to_numpy().view(np.uint32)[:2])
+        stats.copy_from_numpy(np.zeros(2, dtype=np.uint32))
+        current = self._pipeline.max_sort_pairs
+        fraction = self._pair_fraction
+        need = int(peak / max(fraction, 1e-3))
+        if not overflows:
+            if fraction < 1.0 and need < 0.7 * current:
+                self._pair_fraction = min(1.0, 0.85 * current / max(1, need))
+                self._scene_dirty.set()
+                return True
+            return False
+        want = min(self._pair_cap(), max(int(need * 1.25), current * 3 // 2))
+        if want > current:
+            self._reallocate_keeping_splats(self.width, self.height, want)
+            self._explicit_sort_pairs = want
+            print(f"[Viewer] sort buffer grown to {want:,} pairs (frame needed {need:,})")
+            self._scene_dirty.set()
+            return True
+        if self._lod_ready:
+            self._pair_fraction = max(0.02, min(1.0, 0.85 * current / max(1, need)))
+            if not self._pair_warned:
+                self._pair_warned = True
+                print(f"[Viewer] far view needs {need:,} sort pairs; drawing the most visible "
+                      f"{self._pair_fraction:.0%} of the splats within {current:,}")
+            self._scene_dirty.set()
+            return True
+        if not self._pair_warned:
+            self._pair_warned = True
+            self.state.notify("Model too large for the viewer's VRAM share at this zoom: "
+                              "the farthest splats are skipped")
+        return False
+
+    def _reallocate_keeping_splats(self, width: int, height: int, pairs: int) -> None:
+        """Re-allocate the viewer pipeline (frame size / sort pairs), keeping the splats.
+
+        Caller holds the render lock. The old buffers stay referenced until their contents
+        have been copied into the new allocation on the GPU.
+        """
+        with self.runtime.queue_scope():
+            self.runtime.wait_for_idle()
+        pipeline = self._pipeline
+        old = pipeline.buffers
+        vignetting = pipeline.rasterizer.natural_vignetting
+        pipeline.width, pipeline.height = int(width), int(height)
+        pipeline.resize(pipeline.max_splats, pairs)
+        new = pipeline.buffers
+        pipeline.rasterizer.natural_vignetting = vignetting
+        batch = self.runtime.command_batch("viewer_grow_frame")
+        enc = batch.encoder
+        pairs = [(old.primitive.values.storage, new.primitive.values.storage),
+                 (old.primitive.active_count.storage, new.primitive.active_count.storage),
+                 (old.primitive.filter_3d.storage, new.primitive.filter_3d.storage)]
+        if old.sh is not None and new.sh is not None:
+            pairs.append((old.sh.features_rest.storage, new.sh.features_rest.storage))
+        for src, dst in pairs:
+            size = min(src.size, dst.size)
+            if size > 0:
+                enc.copy_buffer(dst, 0, src, 0, size)
+        self.runtime.wait_for_submit(self.runtime.submit(batch))
+        del old
+        self.width, self.height = width, height
+        self._scene_dirty.set()
 
     def live_splat_count(self, train_pipeline: TrainingPipeline) -> int:
         with self.runtime.queue_scope():
@@ -542,11 +544,15 @@ class Viewer:
         count = self.live_splat_count(train_pipeline)
         # Densify keeps the count on the GPU, so this snapshot read is the panel's live source.
         self.state.publish_training(gaussians=count)
-        if count <= self.max_splats:
-            self._copy_snapshot(train_pipeline, count)
-            return
-        with self._render_lock:      # no frame may draw the new, still-empty buffers
-            self._grow(count, limit=train_pipeline.max_splats)
+        with self._render_lock:
+            if count > self.max_splats:     # no frame may draw the new, still-empty buffers
+                try:
+                    self._grow(count, limit=train_pipeline.max_splats)
+                except ViewerMemoryError as error:
+                    if not self._snapshot_warned:
+                        self._snapshot_warned = True
+                        self.state.notify(f"Live preview paused: {error}", ERROR)
+                    return
             self._copy_snapshot(train_pipeline, count)
 
     def _copy_snapshot(self, train_pipeline: TrainingPipeline, count: int) -> None:
@@ -567,7 +573,125 @@ class Viewer:
         self._pipeline.set_active_sh_degree(train_pipeline.active_sh_degree)
         self._pipeline.set_extinction_hardness(train_pipeline.extinction_hardness)
         self._has_data = count > 0
+        self._splat_count = count
+        self._lod_ready = False
+        self._pair_fraction = 1.0
+        _model_changed(self)
         self.invalidate_scene()
+
+
+    def _lod_count(self, moving: bool) -> int | None:
+        """The splat count to draw this frame, or None for all of them."""
+        n = int(getattr(self, "_splat_count", 0) or 0)
+        if not self._lod_ready or n <= 0:
+            return None
+        ws = self.workspace
+        frac = ws.lod_static * self._pair_fraction
+        if moving and n > LOD_MIN_SPLATS:
+            frac *= ws.lod_moving
+        if frac >= 0.999:
+            return None
+        return max(1, min(n, int(n * frac)))
+
+    def read_model(self) -> dict | None:
+        """The displayed model as a load_ply-style dict (for LOD reordering)."""
+        if not self._has_data:
+            return None
+        with self._render_lock, self.runtime.queue_scope():
+            pipe = self._pipeline
+            g = pipe.primitives.read()
+            n = len(g)
+            rest = (pipe.primitives.read_features_rest(n) if pipe.buffers.sh_enabled else None)
+            f3d = (pipe.buffers.primitive.filter_3d.to_numpy().view(np.float32)[:n].copy()
+                   if pipe.raster_config.mip_enabled else None)
+        from trainer.data.ply import gaussians_to_snapshot
+        data = gaussians_to_snapshot(g, rest)
+        data["filter_3d"] = f3d
+        if f3d is not None:
+            data["mip_kernel_size"] = float(pipe.raster_config.kernel_size)
+        data["active_sh_degree"] = int(pipe.active_sh_degree)
+        data["natural_vignetting"] = float(pipe.rasterizer.natural_vignetting)
+        return data
+
+    def optimize_lod(self) -> bool:
+        """Reorder the displayed model for level of detail (after training finished)."""
+        if (self._lod_ready or not self._has_data
+                or int(getattr(self, "_splat_count", 0) or 0) <= LOD_MIN_SPLATS):
+            return False
+        data = self.read_model()
+        if data is None:
+            return False
+        self.show_model(data)
+        return True
+
+    def load_compare(self, data: dict, label: str) -> int:
+        """Load a second model to compare against the displayed one (left of the divider)."""
+        with self._render_lock:
+            with self.runtime.queue_scope():
+                self.runtime.wait_for_idle()
+            self._compare = None
+            self._compare = self._compare_pipeline(data)
+            self._compare_data = data
+            self.compare_label = label
+        self.workspace.compare_label = label
+        self.workspace.compare_split = 0.5
+        self.invalidate_scene()
+        return int(len(data["means"]))
+
+    def _compare_pipeline(self, data: dict) -> TrainingPipeline:
+        """A render-only pipeline holding ``data`` at the viewer's current frame size."""
+        rest = data.get("features_rest")
+        degree = (int(round(math.sqrt(rest.shape[1] / 3 + 1))) - 1) if rest is not None else 0
+        count = int(len(data["means"]))
+        mip = "mip_kernel_size" in data and data.get("filter_3d") is not None
+        pipe = TrainingPipeline(
+            device=self.device, width=self.width, height=self.height, max_splats=max(count, 1),
+            max_sort_pairs=self._pipeline.max_sort_pairs, gpu_lock=self.gpu_lock,
+            viewer_only=True, appearance_config=AppearanceConfig(sh_degree=degree),
+            raster_config=RasterConfig(mip_enabled=mip,
+                                       kernel_size=float(data.get("mip_kernel_size", 0.3))),
+            slang_session=self._slang_session)
+        with self.runtime.queue_scope():
+            pipe.load_snapshot(
+                means=np.asarray(data["means"], dtype=np.float32),
+                log_scales=data["log_scales"], rot_quats=data["rot_quats"],
+                opacities=data["opacities"], color_logits=data["color_logits"],
+                features_rest=rest, filter_3d=data.get("filter_3d") if mip else None,
+                natural_vignetting=float(data.get("natural_vignetting", 0.0) or 0.0),
+                active_sh_degree=int(data.get("active_sh_degree", degree)),
+                opacity_logits=data.get("opacity_logits"))
+        pipe.set_extinction_hardness(1.0)
+        return pipe
+
+    def clear_compare(self) -> None:
+        with self._render_lock:
+            with self.runtime.queue_scope():
+                self.runtime.wait_for_idle()
+            self._compare = None
+            self._compare_data = None
+            self.compare_label = ""
+        self.workspace.compare_split = -1.0
+        self.invalidate_scene()
+
+    def render_image(self, camera, width: int, height: int, *,
+                     alpha: bool = False) -> np.ndarray | None:
+        """Render ``camera`` offscreen at width x height: an (h, w, 3) float RGB image over
+        black, or (h, w, 4) premultiplied RGBA with ``alpha`` (None without a model).
+        Holds the render lock; the window redraws after."""
+        if not self._has_data:
+            return None
+        with self._render_lock:
+            if width > self.width or height > self.height:
+                self._grow_frame(max(width, self.width), max(height, self.height))
+            ws = self.workspace
+            with self.runtime.queue_scope():
+                self._pipeline.rasterizer.set_frame_size(int(width), int(height))
+                self._pipeline.rasterizer.clip_box = ws.clip.raster(ws.vertical())
+                self._pipeline.rasterize(camera)
+                self.runtime.wait_for_idle()
+                img = self._pipeline.read_output_image()[:height, :width, :4 if alpha else 3].copy()
+        self.invalidate_scene()
+        return np.clip(img, 0.0, 1.0)
 
     def preview_points(self, initial_points: dict) -> int:
         means = np.asarray(initial_points["means"], dtype=np.float32)
@@ -590,12 +714,87 @@ class Viewer:
             self._pipeline.set_active_sh_degree(0)
             self._pipeline.set_extinction_hardness(1.0)
             self._has_data = count > 0
+            self._splat_count = count
+            self._lod_ready = True
+            self._pair_fraction = 1.0
+        rig = getattr(self, "_rig", None)
+        if rig is not None and count:
+            try:
+                rig.set_scene_points(means)
+            except Exception as error:  # noqa: BLE001 - bounds are a navigation nicety
+                print(f"[Viewer] could not estimate scene bounds: {error}")
+        _model_changed(self)
         self.invalidate_scene()
         return count
+
+    def show_model(self, data: dict) -> int:
+        """Display a trained model read by :func:`trainer.data.ply.load_ply` (a reopened project).
+
+        Rebuilds the render pipeline when the model's SH degree differs from the current one.
+        The splats are stored most-important first (level of detail, :meth:`_lod_count`)."""
+        data = lod_order(data)
+        means = np.asarray(data["means"], dtype=np.float32)
+        count = int(len(means))
+        rest = data.get("features_rest")
+        degree = (int(round(math.sqrt(rest.shape[1] / 3 + 1))) - 1) if rest is not None else 0
+        with self._render_lock:
+            with self.runtime.queue_scope():
+                self.runtime.wait_for_idle()
+            if degree != self.sh_degree:
+                self.sh_degree = degree
+                self.max_splats = max(count, self.max_splats)
+                self._pipeline = self._build_view_pipeline(
+                    self.max_splats, degree, self._mip_enabled, self._mip_kernel_size,
+                    self._explicit_sort_pairs)
+            elif count > self.max_splats:
+                self._grow(count, limit=count)
+            filter_3d = data.get("filter_3d")
+            if self._pipeline.raster_config.mip_enabled and filter_3d is None:
+                filter_3d = np.zeros(count, dtype=np.float32)
+            elif not self._pipeline.raster_config.mip_enabled:
+                filter_3d = None
+            with self.runtime.queue_scope():
+                self._pipeline.load_snapshot(
+                    means=means, log_scales=data["log_scales"], rot_quats=data["rot_quats"],
+                    opacities=data["opacities"], color_logits=data["color_logits"],
+                    features_rest=rest,
+                    natural_vignetting=float(data.get("natural_vignetting", 0.0) or 0.0),
+                    filter_3d=filter_3d,
+                    active_sh_degree=int(data.get("active_sh_degree", degree)),
+                    opacity_logits=data.get("opacity_logits"))
+            self._pipeline.set_extinction_hardness(1.0)
+            self._has_data = count > 0
+            self._splat_count = count
+            self._lod_ready = True
+            self._pair_fraction = 1.0
+        try:
+            self._rig.set_scene_points(means)
+        except Exception as error:  # noqa: BLE001
+            print(f"[Viewer] could not estimate scene bounds: {error}")
+        _model_changed(self)
+        self.invalidate_scene()
+        print(f"[Viewer] showing a saved model: {count:,} splats, SH degree {degree}")
+        return count
+
+    def _read_means(self) -> np.ndarray | None:
+        """Centres of the visible splats on screen (for measuring), downloaded from the GPU."""
+        if not self._has_data:
+            return None
+        with self._render_lock, self.runtime.queue_scope():
+            g = self._pipeline.primitives.read()
+        if len(g) == 0:
+            return None
+        op = np.asarray(g["opacity"], dtype=np.float32)
+        keep = op > min(-1.1, float(np.percentile(op, 50)))
+        return np.ascontiguousarray(np.asarray(g["mean"], dtype=np.float32)[keep])
 
     def clear_view(self) -> None:
         with self._render_lock:      # no frame mid-read of the buffers
             self._has_data = False
+            self._splat_count = 0
+        if getattr(self, "workspace", None) is not None:
+            self.workspace.reset()
+        self._rig.clear_bounds()
         self._rig.set_camera_sets(())
         self._training_active = False
         print("[Viewer] view cleared")
@@ -621,19 +820,30 @@ class Viewer:
     def resume_frame_budget(self) -> None:
         self._frame_budget_off.clear()
 
+    def _training_fps(self) -> float:
+        settings = getattr(self, "view_settings", None)
+        return float(settings.training_fps) if settings is not None else TRAINING_SCENE_FPS
+
     def _training_frame_interval(self) -> float:
+        """Minimum seconds between scene renders while the optimizer shares the GPU (0 = no cap)."""
         if (not self._training_active or self._frame_budget_off.is_set()
                 or self._pause_event.is_set()):
             return 0.0
-        return 1.0 / TRAINING_SCENE_FPS
+        return 1.0 / max(1.0, self._training_fps())
 
     def _scene_due(self, now: float) -> bool:
-        interval = self._training_frame_interval()
-        if not interval or self._scene_dirty.is_set():
+        """Whether this frame must re-rasterize the scene.
+
+        A cached frame is re-presented for free, so the scene renders only when something
+        changed: new data / a snap / a resize (``_scene_dirty``) at once, camera motion every
+        frame - capped at the training budget while the optimizer shares the GPU.
+        """
+        if self._scene_dirty.is_set():
             return True
-        if self._rig.index >= 0:            # parked: only new data moves the image
+        if not getattr(self, "_camera_moving", False):
             return False
-        return (now - self._last_scene_s) >= interval
+        interval = self._training_frame_interval()
+        return not interval or (now - self._last_scene_s) >= interval
 
     def set_training_active(self, active: bool = True) -> None:
         self._training_active = active
@@ -648,6 +858,7 @@ class Viewer:
 
     def resume_rendering(self) -> None:
         self._suspend.clear()
+        self.invalidate_scene()
 
     def is_paused(self) -> bool:
         return self._pause_event.is_set()
@@ -763,45 +974,77 @@ class Viewer:
         self.state.notify(f"Viewer {context} - see diagnostics", ERROR)
         report_exception(f"[Viewer] {context}", error, self.state)
 
+    def _escape(self, mouse: dict) -> None:
+        mouse.update(captured=False, mode=NAV_NONE)
+        measures = self.workspace.measures
+        if measures.draft is not None:
+            measures.cancel()
+        elif measures.tool:
+            measures.set_tool("")
+
+    def _bookmark_view(self) -> None:
+        view = self.workspace.save_view()
+        self.state.notify(f"Saved {view.name}")
+
     def _set_up_ref(self) -> None:
         self._rig.cam.set_ref_up_to_current()
+        self.state.notify("Horizon levelled to the current view")
         print("[Viewer] up reference set to current view")
 
     def _save_frame(self) -> None:
         """Write the last rendered frame to a PNG for offline diffing against the eval output."""
         try:
             from PIL import Image
-            img = self._pipeline.read_output_image()[..., :3]
+            w, h = self._scene_size
+            img = self._pipeline.read_output_image()[:h, :w, :3]
             png = (np.clip(img, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
             name = self._rig.current_name()
             label = (f"{self._rig.set_label}cam_" + name.replace("/", "_").replace("\\", "_")
                      if self._rig.index >= 0 else "freefly")
             path = os.path.abspath(f"viewer_grab_{label}.png")
             Image.fromarray(png, mode="RGB").save(path)
+            self.state.notify(f"Frame saved: {os.path.basename(path)}")
             print(f"[Viewer] saved frame for {name} -> {path}")
         except Exception as e:  # noqa: BLE001 - a failed grab must not stop the loop
             self._report_error("frame grab failed", e)
+
 
     def _build_input(self, mouse: dict) -> InputMap:
         keys = InputMap().hold_many([
             (spy.KeyCode.w, "w"), (spy.KeyCode.a, "a"), (spy.KeyCode.s, "s"),
             (spy.KeyCode.d, "d"), (spy.KeyCode.q, "q"), (spy.KeyCode.e, "e"),
             (spy.KeyCode.r, "r"), (spy.KeyCode.t, "t"),  # R/T roll
+            (spy.KeyCode.left_shift, "shift"), (spy.KeyCode.right_shift, "shift"),
         ])
         keys.press(spy.KeyCode.c, lambda: self._rig.step(+1))
         keys.press(spy.KeyCode.v, lambda: self._rig.step(-1))
         keys.press(spy.KeyCode.p, self._grab.set)
         keys.press(spy.KeyCode.y, self._set_up_ref)
-        keys.press(spy.KeyCode.escape, lambda: mouse.update(captured=False))
+        keys.press(spy.KeyCode.f, self._rig.frame_scene)
+        keys.press(spy.KeyCode.g, self._rig.focus_center)
+        keys.press(spy.KeyCode.home, self._rig.reset_view)
+        keys.press(spy.KeyCode.escape, lambda: self._escape(mouse))
+        keys.press(spy.KeyCode.backspace, self.workspace.measures.undo_point)
+        keys.press(spy.KeyCode.enter, self.workspace.measures.finish)
+        keys.press(spy.KeyCode.b, self._bookmark_view)
         return (keys
-                .document("WASD / QE", "move")
-                .document("drag", "look around")
-                .document("wheel", "move speed")
+                .document("Left drag", "pan")
+                .document("Right drag", "orbit around the screen centre")
+                .document("Ctrl + right drag", "look around in place")
+                .document("Wheel", "zoom (Shift + wheel: fly speed)")
+                .document("WASD / QE", "fly (hold Shift to go faster)")
+                .document("F", "frame the scene")
+                .document("G", "orbit the scene centre")
+                .document("Home", "reset view")
                 .document("R / T", "roll view")
                 .document("Y", "level horizon to view")
-                .document("C / V", "next / prev camera")
+                .document("C / V", "next / prev dataset camera")
                 .document("P", "save frame to PNG")
-                .document("F1", "show / hide panel"))
+                .document("Click (measure tool)", "add a point; double-click / Enter / right-click to finish")
+                .document("Backspace / Esc", "undo last point / cancel the measurement")
+                .document("B", "save the current view")
+                .document("F1", "show / hide panel")
+                .document("F2", "controls and shortcuts"))
 
     def _panel_actions(self) -> Actions:
         return Actions(
@@ -828,6 +1071,7 @@ class Viewer:
         )
 
     def _build_panel(self, view, keys: InputMap) -> Panel:
+        """The classic sgl panel, used when ``imgui_bundle`` is unavailable."""
         panel = Panel(self.device, title="PERF-GS", anchor="left",
                       thickness=430.0, min_thickness=380.0)
         actions = self._panel_actions()
@@ -868,6 +1112,50 @@ class Viewer:
         diagnostics_section(panel, view, actions, show=lambda: view.show_log)
         return panel
 
+    def _build_studio(self, keys: InputMap, window: spy.Window) -> studio.StudioUI:
+        return studio.StudioUI(
+            self.device, hub=self._hub, actions=self._panel_actions(),
+            setup=self.state.setup if self._hub else None, rig=self._rig,
+            commands=studio.UiCommands(
+                quit=lambda: self.stop(),
+                save_frame=self._grab.set,
+                level_horizon=self._set_up_ref,
+                frame_scene=self._rig.frame_scene,
+                focus_center=self._rig.focus_center,
+                reset_view=self._rig.reset_view,
+                invalidate=self.invalidate_scene,
+                shortcuts=tuple(keys.describe()),
+            ),
+            settings=self.view_settings, scale=display_scale(),
+            workspace=self.workspace,
+            request=self.state.request if self._hub else None,
+            recent=_recent_projects)
+
+
+    def _camera_state(self, viewport: Rect) -> tuple:
+        cam = self._rig.cam
+        return (tuple(np.round(cam.eye, 7)), tuple(np.round(cam.forward, 7)),
+                tuple(np.round(cam.up, 7)), round(self._rig.fovy, 4), self._rig.index,
+                int(viewport.w), int(viewport.h))
+
+    def _render_size(self, viewport: Rect, moving: bool) -> tuple[tuple[int, int], float]:
+        """Pixels to rasterize for ``viewport``, and the resolution scale they represent."""
+        settings = self.view_settings
+        base = max(0.1, min(1.0, float(settings.render_scale)))
+        scale = base
+        if moving and settings.adaptive:
+            target_ms = 1000.0 / max(10.0, float(settings.target_fps))
+            cost = self._scene_cost_ms
+            if cost > target_ms * 0.9:
+                self._adaptive_scale = max(ADAPTIVE_MIN, self._adaptive_scale * 0.82)
+            elif cost < target_ms * 0.55:
+                self._adaptive_scale = min(1.0, self._adaptive_scale * 1.06)
+            scale = base * self._adaptive_scale
+        w = max(16, int(round(viewport.w * scale)))
+        h = max(16, int(round(viewport.h * scale)))
+        return (w, h), scale
+
+
     def _run_inner(self):
         window = spy.Window(width=self.width, height=self.height, title="PERF-GS")
 
@@ -880,35 +1168,172 @@ class Viewer:
         render_lock = self._render_lock   # main-loop vs on_resize vs reconfigure
 
         view = self.state.view()
-        mouse = {"captured": False, "x": 0.0, "y": 0.0}
+        mouse = {"captured": False, "x": 0.0, "y": 0.0, "mode": NAV_NONE, "button": None,
+                 "last_click": 0.0, "last_pos": (0.0, 0.0), "hover": (-1.0, -1.0)}
         keys = self._build_input(mouse)
-        ui = self._build_panel(view, keys)
-        keys.press(spy.KeyCode.f1, ui.toggle)
-        print(f"[Viewer] panel: {ui.dock.thickness_px:.0f}px wide "
-              f"(display scale {ui.dock.scale:.2f}x)")
+        presenter = _Presenter(self.device, self._slang_session)
+
+        use_studio = studio.available()
+        ui = None
+        panel = None
+        if use_studio:
+            try:
+                ui = self._build_studio(keys, window)
+                print(f"[Viewer] studio UI ready (display scale {ui.scale:.2f}x)")
+            except Exception as error:  # noqa: BLE001 - fall back to the classic panel
+                report_exception("[Viewer] studio UI unavailable, using the classic panel", error)
+                ui = None
+        if ui is None:
+            panel = self._build_panel(view, keys)
+            print(f"[Viewer] panel: {panel.dock.thickness_px:.0f}px wide "
+                  f"(display scale {panel.dock.scale:.2f}x)")
+            keys.press(spy.KeyCode.f1, panel.toggle)
+        else:
+            keys.press(spy.KeyCode.f1, ui.toggle_sidebar)
+            keys.press(spy.KeyCode.f2, ui.toggle_shortcuts)
+            keys.press(spy.KeyCode.o, lambda: self._ctrl_shortcut(keys, "browse"))
+            keys.press(spy.KeyCode.e, lambda: self._ctrl_shortcut(keys, "export"))
+            keys.press(spy.KeyCode.s, lambda: self._ctrl_shortcut(keys, "save_project"))
+
+        viewport = Rect(0.0, 0.0, float(self.width), float(self.height))
+        frame = studio.FrameInfo()
+        cursor = {"shape": None}
+        pivot = {"until": 0.0}
+
+        def in_viewport(x: float, y: float) -> bool:
+            return (viewport.x <= x < viewport.x + viewport.w
+                    and viewport.y <= y < viewport.y + viewport.h)
+
+        def set_cursor(shape) -> None:
+            if shape is not None and shape != cursor["shape"]:
+                try:
+                    window.cursor_shape = shape
+                    cursor["shape"] = shape
+                except Exception:  # noqa: BLE001 - cosmetic
+                    pass
 
         def on_key(event):
-            if ui.handle_keyboard(event):
+            if ui is not None:
+                ui.handle_keyboard(event)
+                typing = ui.wants_keyboard
+            else:
+                typing = panel.handle_keyboard(event)
+            self._ctrl_down = bool(event.has_modifier(spy.KeyModifier.ctrl))
+            if typing and not event.is_key_release():
                 return
             keys.handle(event)
 
+        def drag_mode(button, ctrl: bool) -> str:
+            if button == spy.MouseButton.right:
+                return NAV_LOOK if ctrl else NAV_ORBIT
+            return NAV_PAN
+
+        def begin_gesture(mode: str, x: float, y: float) -> None:
+            """Aim the gesture at the scene surface (orbit centre / grabbed pan point)."""
+            try:
+                if mode == NAV_ORBIT:
+                    self._rig.begin_orbit()
+                elif mode == NAV_PAN:
+                    self._rig.begin_pan(x, y, viewport)
+            except Exception as error:  # noqa: BLE001 - picking is a nicety, never fatal
+                print(f"[Viewer] depth pick failed: {error}")
+
         def on_mouse(event):
-            if ui.handle_mouse(event):
-                mouse["captured"] = False  # don't drive the camera from panel clicks
+            x, y = float(event.pos[0]), float(event.pos[1])
+            if event.is_scroll():
+                x, y = mouse["hover"]
+            else:
+                mouse["hover"] = (x, y)
+            if ui is not None:
+                over_ui = ui.handle_mouse(event) or not in_viewport(x, y)
+            else:
+                over_ui = panel.handle_mouse(event)
+            ctrl = event.has_modifier(spy.KeyModifier.ctrl)
+            measures = self.workspace.measures
+            if event.is_button_down():
+                if over_ui and not mouse["captured"]:
+                    return
+                if (ui is not None and event.button == spy.MouseButton.left and not ctrl
+                        and not mouse["captured"]
+                        and self.workspace.clip_press(x, y, viewport, 14.0 * ui.scale)):
+                    mouse.update(captured=True, x=x, y=y, button=event.button, mode=NAV_NONE,
+                                 gizmo=True)
+                    mouse["press"] = None
+                    return
+                now = time.monotonic()
+                mouse["press"] = (x, y, now, event.button)
+                if (event.button == spy.MouseButton.left and now - mouse["last_click"] < DOUBLE_CLICK_S
+                        and abs(x - mouse["last_pos"][0]) + abs(y - mouse["last_pos"][1]) < 6):
+                    if measures.tool:
+                        measures.finish()
+                    else:
+                        self._rig.frame_scene()
+                    mouse["last_click"] = 0.0
+                elif event.button == spy.MouseButton.left:
+                    mouse["last_click"], mouse["last_pos"] = now, (x, y)
+                mode = drag_mode(event.button, ctrl)
+                mouse.update(captured=True, x=x, y=y, button=event.button, mode=mode)
+                if ui is not None:
+                    begin_gesture(mode, x, y)
+                return
+            if event.is_button_up():
+                if mouse.get("gizmo"):
+                    if event.button == mouse["button"]:
+                        self.workspace.clip_release()
+                        mouse.update(captured=False, mode=NAV_NONE, button=None, gizmo=False)
+                    return
+                press = mouse.get("press")
+                clicked = (press is not None and press[3] == event.button
+                           and abs(x - press[0]) + abs(y - press[1]) < 5
+                           and time.monotonic() - press[2] < 0.5)
+                if mouse["captured"] and event.button == mouse["button"]:
+                    mouse.update(captured=False, mode=NAV_NONE, button=None)
+                mouse["press"] = None
+                if clicked and ui is not None and (measures.tool or self.workspace.inspect):
+                    if event.button == spy.MouseButton.left and not ctrl:
+                        try:
+                            self.workspace.click(x, y, viewport)
+                        except Exception as error:  # noqa: BLE001 - picking must not kill input
+                            print(f"[Viewer] measurement pick failed: {error}")
+                    elif event.button == spy.MouseButton.right and measures.draft is not None:
+                        measures.finish()
                 return
             if event.is_scroll():
-                self._rig.cam.adjust_speed(float(event.scroll.y))
+                if over_ui:
+                    return
+                steps = float(event.scroll.y)
+                if event.has_modifier(spy.KeyModifier.shift):
+                    self._rig.cam.adjust_speed(steps)
+                    self.state.notify(f"Fly speed {self._rig.cam.speed:.3g} /s")
+                else:
+                    self._rig.before_zoom()
+                    self._rig.nav.add_zoom(steps)
+                    pivot["until"] = time.monotonic() + PIVOT_FADE_S
                 return
-            if event.is_button_down():
-                mouse.update(captured=True, x=event.pos[0], y=event.pos[1])
-            elif event.is_button_up():
-                mouse["captured"] = False
-            elif event.is_move() and mouse["captured"]:
-                dx = event.pos[0] - mouse["x"]
-                dy = event.pos[1] - mouse["y"]
-                mouse["x"], mouse["y"] = event.pos[0], event.pos[1]
-                self._rig.cam.rotate(dx, dy)
-                self._rig.leave()
+            if event.is_move() and not mouse["captured"] and ui is not None:
+                if over_ui:
+                    self.workspace.gizmo.hover = None
+                else:
+                    self.workspace.request_hover(x, y, viewport)
+                    self.workspace.clip_hover(x, y, viewport, 14.0 * ui.scale)
+            if event.is_move() and mouse.get("gizmo"):
+                self.workspace.clip_drag(x, y, viewport,
+                                         vertical=event.has_modifier(spy.KeyModifier.shift),
+                                         snap=ctrl)
+                return
+            if event.is_move() and mouse["captured"]:
+                dx, dy = x - mouse["x"], y - mouse["y"]
+                mouse["x"], mouse["y"] = x, y
+                if ui is None:
+                    self._rig.cam.rotate(dx, dy)
+                    self._rig.leave()
+                    return
+                if mouse["button"] == spy.MouseButton.right:
+                    mode = drag_mode(mouse["button"], ctrl)
+                    if mode != mouse["mode"]:
+                        mouse["mode"] = mode
+                        begin_gesture(mode, x, y)
+                self._rig.nav.add(mouse["mode"], dx, dy)
 
         def on_drop(paths) -> None:
             if paths:
@@ -924,33 +1349,123 @@ class Viewer:
             surf_w, surf_h = w, h
             self.invalidate_scene()
 
-        def render_frame():
+        timing = {"last": time.perf_counter(), "fps": 0.0, "ms": 0.0}
+        try:
+            gpu_clock = {"pool": self.device.create_query_pool(spy.QueryType.timestamp, 2)}
+        except Exception:
+            gpu_clock = {"pool": None}
+
+        def render_frame(dt: float):
+            nonlocal viewport
             with render_lock:
                 if self._suspend.is_set():   # hub setup owns the GPU queue
                     return
+                t0 = time.perf_counter()
                 w, h = surf_w, surf_h
-                ui.layout(w, h)
-                ui.refresh()
+                now = time.perf_counter()
+                moving = self._camera_moving
+                if ui is not None:
+                    frame.has_data = self._has_data
+                    frame.splats = int(getattr(self, "_splat_count", 0) or view.stats.gaussians or 0)
+                    frame.fps, frame.frame_ms = timing["fps"], timing["ms"]
+                    frame.render_size = self._scene_size if self._has_data else (0, 0)
+                    frame.resolution_scale = self._scene_scale
+                    frame.nav_mode = mouse["mode"] if mouse["captured"] else ""
+                    frame.moving = moving
+                    remaining = pivot["until"] - time.monotonic()
+                    frame.pivot_flash = (1.0 if (mouse["captured"] and mouse["mode"] in (NAV_ORBIT, NAV_PAN))
+                                         else max(0.0, remaining / PIVOT_FADE_S))
+                    viewport = ui.build(w, h, dt, view, frame)
+                else:
+                    panel.layout(w, h)
+                    panel.refresh()
+                    viewport = Rect(0.0, 0.0, float(w), float(h))
+
                 surface_tex = surface.acquire_next_image()
                 if surface_tex is None:      # can happen transiently on resize
+                    if ui is not None:
+                        from imgui_bundle import imgui
+                        imgui.render()
                     return
                 batch = self.runtime.command_batch("viewer_frame")
                 enc = batch.encoder
-                if self._has_data:
-                    now = time.perf_counter()
-                    if self._scene_due(now):
-                        camera = self._rig.camera(self.width, self.height, w / h)
-                        with self._pipeline.commands.attached(batch):
-                            self._pipeline.rasterize(camera)
-                        self._scene_dirty.clear()
-                        self._last_scene_s = now
-                    enc.blit(surface_tex, self._pipeline.buffers.raster.output_image)
+                rendered = False
+                if gpu_clock["pool"] is not None:
+                    gpu_clock["pool"].reset()
+                if self._has_data and self._scene_due(now):
+                    (rw, rh), scale = self._render_size(viewport, moving)
+                    if rw > self.width or rh > self.height:
+                        try:
+                            self._grow_frame(rw, rh)
+                        except ViewerMemoryError:
+                            fit = min(self.width / rw, self.height / rh)
+                            rw = max(1, min(self.width, int(rw * fit)))
+                            rh = max(1, min(self.height, int(rh * fit)))
+                    self._pipeline.rasterizer.set_frame_size(rw, rh)
+                    camera = self._rig.camera(rw, rh, viewport.w / max(1.0, viewport.h))
+                    pool = gpu_clock["pool"]
+                    if pool is not None:
+                        enc.write_timestamp(pool, 0)
+                    ws = self.workspace
+                    clip_box = ws.clip.raster(ws.vertical())
+                    self._pipeline.rasterizer.clip_box = clip_box
+                    lod = self._lod_count(moving)
+                    counter = self._pipeline.buffers.primitive.active_count.storage
+                    if lod is not None:
+                        enc.upload_buffer_data(counter, 0, np.array([lod], dtype=np.uint32))
+                    with self._pipeline.commands.attached(batch):
+                        self._pipeline.rasterize(camera)
+                    if lod is not None:
+                        enc.upload_buffer_data(counter, 0, np.array([self._splat_count],
+                                                                    dtype=np.uint32))
+                    if (self._compare is not None and ws.compare_split >= 0.0
+                            and (rw > self._compare.width or rh > self._compare.height)):
+                        self._compare = self._compare_pipeline(self._compare_data)
+                    if self._compare is not None and ws.compare_split >= 0.0:
+                        self._compare.rasterizer.set_frame_size(rw, rh)
+                        self._compare.rasterizer.clip_box = clip_box
+                        with self._compare.commands.attached(batch):
+                            self._compare.rasterize(camera)
+                    if pool is not None:
+                        enc.write_timestamp(pool, 1)
+                    self._scene_dirty.clear()
+                    self._last_scene_s = now
+                    self._scene_size, self._scene_scale = (rw, rh), scale
+                    self._camera_signature = self._camera_state(viewport)
+                    rendered = True
+                presenter.ensure(w, h)
+                comparing = self._compare is not None and self.workspace.compare_split >= 0.0
+                present = presenter.record(
+                    enc, source=self._pipeline.buffers.raster.output_image,
+                    src_size=self._scene_size, viewport=viewport, has_scene=self._has_data,
+                    background=self.view_settings.background,
+                    compare=self._compare.buffers.raster.output_image if comparing else None,
+                    compare_size=self._scene_size,
+                    compare_split=self.workspace.compare_split if comparing else -1.0)
+                enc.blit(surface_tex, present)
+                if ui is not None:
+                    ui.render(surface_tex, enc)
                 else:
-                    enc.clear_texture_float(surface_tex, clear_value=BACKDROP)
-                ui.begin(w, h, window)
-                ui.end(surface_tex, enc)
+                    panel.begin(w, h, window)
+                    panel.end(surface_tex, enc)
                 submit = self.runtime.submit(batch, after_submit=surface.present)
                 self.runtime.wait_for_submit(submit)
+                if rendered:
+                    cost = None
+                    if gpu_clock["pool"] is not None:
+                        try:
+                            ts = gpu_clock["pool"].get_timestamp_results(0, 2)
+                            cost = max(0.0, (ts[1] - ts[0]) * 1000.0)
+                        except Exception:
+                            gpu_clock["pool"] = None
+                    if cost is None:
+                        cost = (time.perf_counter() - t0) * 1000.0
+                    self._scene_cost_ms = (cost if self._scene_cost_ms == 0.0
+                                           else 0.7 * self._scene_cost_ms + 0.3 * cost)
+                    try:
+                        self._check_sort_overflow()
+                    except Exception as exc:
+                        print(f"[Viewer] sort-buffer check failed: {exc}")
                 if self._grab.is_set():
                     self._grab.clear()
                     self._save_frame()
@@ -960,7 +1475,7 @@ class Viewer:
                 return
             try:
                 _reconfigure(w, h)
-                render_frame()
+                render_frame(1.0 / 60.0)
             except Exception as e:
                 self._report_error("resize failed", e)
 
@@ -971,8 +1486,25 @@ class Viewer:
             window.on_drop_files = on_drop
 
         watcher = _ShaderWatcher(
-            self.device, self._pipeline, self.runtime) if self.hot_reload else None
+            self.device, self._pipeline, self.runtime,
+            on_reload=self.invalidate_scene) if self.hot_reload else None
         last_time = time.perf_counter()
+        failures = 0
+
+        def _recover_frame(surface, w, h, fmt, ui) -> None:
+            if ui is not None:
+                try:
+                    from imgui_bundle import imgui
+                    imgui.render()
+                except Exception:            # noqa: BLE001 - it was already closed
+                    pass
+            try:
+                with self.runtime.queue_scope():
+                    self.runtime.wait_for_idle()
+                    surface.configure(width=w, height=h, format=fmt)
+            except Exception as error:      # noqa: BLE001
+                print(f"[Viewer] surface reset after a failed frame failed: {error}")
+            self.invalidate_scene()
 
         try:
             while not window.should_close() and not self._stop_event.is_set():
@@ -989,22 +1521,57 @@ class Viewer:
                 now = time.perf_counter()
                 dt = min(now - last_time, 0.1)
                 last_time = now
-                self._rig.advance(keys.held, dt)
+                if dt > 0:
+                    inst = 1.0 / dt
+                    timing["fps"] = inst if timing["fps"] == 0.0 else 0.9 * timing["fps"] + 0.1 * inst
+                    timing["ms"] = dt * 1000.0 if timing["ms"] == 0.0 else 0.9 * timing["ms"] + 0.1 * dt * 1000.0
+
+                nav = self._rig.nav
+                nav.smoothing = self.view_settings.smoothing
+                nav.invert_zoom = self.view_settings.invert_zoom
+                nav.orbit_deg_per_px = 0.25 * self.view_settings.orbit_speed
+                nav.look_deg_per_px = 0.12 * self.view_settings.orbit_speed
+                boost = 4.0 if "shift" in keys.held else 1.0
+                if (self.workspace.fly is not None or self.workspace.tour >= 0) and (
+                        keys.held & MOVE_TAGS or nav.pending):
+                    self.workspace.stop_tour()
+                self.workspace.update(dt)
+                if self._rig.advance(keys.held, dt, viewport_h=viewport.h, boost=boost):
+                    if nav.pending or mouse["captured"]:
+                        pivot["until"] = time.monotonic() + PIVOT_FADE_S
+                if self._has_data and not mouse["captured"]:
+                    self.workspace.update_hover()
+                signature = self._camera_state(viewport)
+                self._camera_moving = (signature != self._camera_signature) or nav.pending
+                if (not self._camera_moving and self._has_data
+                        and self._scene_scale < max(0.1, min(1.0, self.view_settings.render_scale)) - 1e-3):
+                    self.invalidate_scene()
                 view.sample()   # the frame's single, consistent state snapshot
 
-                try:
-                    render_frame()
-                    self._last_error = None
-                except Exception as e:
-                    self._report_error("frame failed; viewer stopped", e)
-                    # A frame failure may leave the acquired surface image unpresented;
-                    # close the viewer without aborting active training.
-                    self._stop_event.set()
-                    break
+                if ui is not None:
+                    if mouse["captured"]:
+                        set_cursor({NAV_PAN: spy.CursorShape.hand}.get(mouse["mode"],
+                                                                       spy.CursorShape.crosshair))
+                    else:
+                        set_cursor(ui.cursor_shape() or spy.CursorShape.arrow)
 
-                # Even a cached scene submits a UI pass and presents on the training GPU.
-                # Wait outside both locks, and count time already spent drawing this frame.
-                remaining = self._training_frame_interval() - (time.perf_counter() - now)
+                try:
+                    render_frame(dt)
+                    self._last_error = None
+                    failures = 0
+                except Exception as e:
+                    failures += 1
+                    if failures >= MAX_FRAME_FAILURES:
+                        self._report_error("frame failed; viewer stopped", e)
+                        self._stop_event.set()
+                        break
+                    self._report_error("frame failed; recovering", e)
+                    _recover_frame(surface, surf_w, surf_h, present_format, ui)
+
+                interval = self._training_frame_interval()
+                if interval:
+                    interval = interval if self._camera_moving else max(interval, 1.0 / TRAINING_UI_FPS)
+                remaining = interval - (time.perf_counter() - now)
                 if remaining > 0:
                     self._stop_event.wait(remaining)
 
@@ -1015,3 +1582,33 @@ class Viewer:
                 window.close()
             except Exception as error:
                 self._report_error("closing the window failed", error)
+
+    def _ctrl_shortcut(self, keys: InputMap, command: str) -> None:
+        """Ctrl+O / Ctrl+E: plain O/E are fly keys, so only act with Ctrl held."""
+        if not getattr(self, "_ctrl_down", False):
+            return
+        snap = self.state.snapshot()
+        if command == "browse" and self._hub and "shift" in keys.held and not snap.busy:
+            self.state.request("open_project")
+        elif command == "browse" and self._hub and snap.can_drop:
+            self.state.request("browse")
+        elif command == "export" and snap.can_export:
+            self.state.request("export")
+        elif (command == "save_project" and self._hub and not snap.training_live
+              and (snap.has_dataset or snap.has_result)):
+            self.state.request("save_project")
+
+
+__all__ = [
+    "FlyCamera",
+    "MOVE_TAGS",
+    "ROLL_SPEED_DEG_S",
+    "TRAINING_SCENE_FPS",
+    "Viewer",
+    "_CameraRig",
+    "_build_proj_matrix",
+    "_build_view_matrix",
+    "_copy_splats",
+    "_fovy_from_proj",
+    "_linear_present_format",
+]

@@ -827,6 +827,15 @@ class Session:
                                exported_mb=float(size_mb)),
                 activity=Activity())
 
+    def result_loaded(self, path: str, size_mb: float, splats: int) -> None:
+        """A model read back from disk (a reopened project): saved, so nothing to protect."""
+        with self._lock:
+            self._snap = replace(
+                self._snap, result_state=ResultState.EXPORTED, result_error="",
+                result=ResultInfo(splats=int(splats), exported_path=str(path),
+                                  exported_mb=float(size_mb), stop_reason="loaded"),
+                activity=Activity())
+
     def result_failed(self, reason: str) -> None:
         with self._lock:
             self._snap = replace(self._snap, result_error=str(reason),

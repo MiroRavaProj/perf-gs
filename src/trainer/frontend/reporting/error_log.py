@@ -88,7 +88,8 @@ class ErrorLog:
             state.log(f"[diagnostics] error log: {self.path}")
             if self.previous_crash is not None:
                 from trainer.frontend.viewer.session import WARN
-                state.notify("The last session ended unexpectedly; see the diagnostics log", WARN)
+                state.notify("The last session ended unexpectedly; its log is in "
+                             "Help > Open error logs", WARN)
                 state.log(f"[diagnostics] previous session did not exit cleanly: "
                           f"{self.previous_crash}")
                 self.previous_crash = None
