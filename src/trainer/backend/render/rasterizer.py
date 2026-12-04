@@ -69,10 +69,13 @@ class Rasterizer(ComputePass):
         self._depth_sort = RadixSort(commands, kernels, raster.depth_sort)
         self.config = config
         self.natural_vignetting: float = 0.0  # Existing False/True map to flat/full strength.
+        self.clip_box: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
         self.width = width
         self.height = height
         self.num_tiles_x = num_tiles_x
         self.num_tiles_y = num_tiles_y
+        self.alloc_width = width
+        self.alloc_height = height
         self._capacity = capacity
         self.camera_buffer = device.create_buffer(
             size=_CAMERA_BYTES,
@@ -81,9 +84,37 @@ class Rasterizer(ComputePass):
         )
         self.sorted_values = sort.resources.values
 
+    def _clip_kwargs(self) -> dict:
+        """bin_count's clip-box uniforms; a disabled box costs one branch per splat."""
+        if self.clip_box is None:
+            zero = spy.float3(0.0, 0.0, 0.0)
+            return dict(clip_enabled=0, clip_center=zero, clip_ax=zero, clip_ay=zero,
+                        clip_az=zero, clip_half=zero)
+        center, axes, half = self.clip_box
+        axes = np.asarray(axes, dtype=np.float64).reshape(3, 3)
+        f3 = lambda v: spy.float3(*(float(c) for c in np.asarray(v).reshape(3)))  # noqa: E731
+        return dict(clip_enabled=1, clip_center=f3(center), clip_ax=f3(axes[0]),
+                    clip_ay=f3(axes[1]), clip_az=f3(axes[2]), clip_half=f3(half))
+
     @property
     def num_tiles(self) -> int:
         return self.num_tiles_x * self.num_tiles_y
+
+    def set_frame_size(self, width: int, height: int) -> None:
+        """Render the next frames at ``width`` x ``height`` (at most the allocated size).
+
+        Every shader derives its tile grid from the camera's image size, and the tile/bucket
+        buffers only shrink with the frame, so no re-allocation is needed.
+        """
+        width = int(width)
+        height = int(height)
+        if not (0 < width <= self.alloc_width and 0 < height <= self.alloc_height):
+            raise ValueError(
+                f"frame {(width, height)} exceeds allocation "
+                f"{(self.alloc_width, self.alloc_height)}")
+        self.width, self.height = width, height
+        self.num_tiles_x = (width + TILE_WIDTH - 1) // TILE_WIDTH
+        self.num_tiles_y = (height + TILE_HEIGHT - 1) // TILE_HEIGHT
 
     def upload_camera(self, camera: Camera) -> None:
         if camera.image_size != (self.width, self.height):
@@ -151,7 +182,8 @@ class Rasterizer(ComputePass):
                 mip_enabled=1 if config.mip_enabled else 0,
                 kernel_size=config.kernel_size,
                 z_near=config.z_near_cull,
-                max_splats=capacity)
+                max_splats=capacity,
+                **self._clip_kwargs())
 
         if self._sh is not None:
             with self._marker_group("sh_forward"):

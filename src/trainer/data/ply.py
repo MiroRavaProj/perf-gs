@@ -161,3 +161,45 @@ def write_gaussian_ply(gaussians: np.ndarray, path: str | Path,
     elif strength:
         comments.append(_STRENGTH_COMMENT + repr(strength))
     PlyData([elem], text=False, comments=comments).write(str(path))
+
+
+def gaussians_to_snapshot(gaussians: np.ndarray, features_rest: np.ndarray | None = None) -> dict:
+    """GPU primitive records (``PrimitiveIO.read``) as a :func:`load_ply`-style dict."""
+    logits = np.asarray(gaussians["opacity"], dtype=np.float32)
+    return {
+        "means": np.ascontiguousarray(gaussians["mean"], dtype=np.float32),
+        "log_scales": np.ascontiguousarray(gaussians["log_scale"], dtype=np.float32),
+        "rot_quats": np.ascontiguousarray(gaussians["rot_quat"], dtype=np.float32),
+        "opacities": (1.0 / (1.0 + np.exp(-logits))).astype(np.float32),
+        "opacity_logits": logits,
+        "color_logits": np.ascontiguousarray(gaussians["sh0"], dtype=np.float32),
+        "features_rest": (np.ascontiguousarray(features_rest, dtype=np.float32)
+                          if features_rest is not None and np.size(features_rest) else None),
+    }
+
+
+def write_snapshot_ply(data: dict, path: str | Path) -> None:
+    """Write a :func:`load_ply`-style dict (the inverse of ``load_ply``)."""
+    means = np.asarray(data["means"], dtype=np.float32)
+    n = len(means)
+    logits = data.get("opacity_logits")
+    if logits is None:
+        p = np.clip(np.asarray(data["opacities"], dtype=np.float64), 1e-7, 1 - 1e-7)
+        logits = np.log(p / (1.0 - p))
+    g = np.empty(n, dtype=[("mean", "f4", 3), ("sh0", "f4", 3), ("opacity", "f4"),
+                           ("log_scale", "f4", 3), ("rot_quat", "f4", 4)])
+    g["mean"] = means
+    g["sh0"] = np.asarray(data["color_logits"], dtype=np.float32)
+    g["opacity"] = np.asarray(logits, dtype=np.float32)
+    g["log_scale"] = np.asarray(data["log_scales"], dtype=np.float32)
+    g["rot_quat"] = np.asarray(data["rot_quats"], dtype=np.float32)
+    rest = data.get("features_rest")
+    f3d = data.get("filter_3d")
+    degree = data.get("active_sh_degree")
+    if degree is None:
+        degree = (int(round(np.sqrt(rest.shape[1] / 3 + 1))) - 1
+                  if rest is not None and np.size(rest) else 0)
+    write_gaussian_ply(g, path, rest, natural_vignetting=float(data.get("natural_vignetting") or 0.0),
+                       filter_3d=None if f3d is None else np.asarray(f3d, dtype=np.float32),
+                       mip_kernel_size=float(data.get("mip_kernel_size") or 0.1),
+                       active_sh_degree=int(degree))

@@ -47,14 +47,15 @@ def floater_mask(means: np.ndarray, opacity_logits: np.ndarray, *, neighbours: i
 
 def save_ply(pipeline: TrainingPipeline, path: str | Path,
              origin: tuple[float, float, float] | None = None, *,
-             remove_floaters: bool = False) -> int:
+             remove_floaters: bool = False, keep_mask=None) -> int:
     """Export the live gaussians as a 3DGS-format .ply (inverse of ``load_ply``).
 
     Positions stay in the training frame: float32 cannot hold geo-referenced coordinates
     (~1e6 m) precisely. A nonzero ``origin`` (``ColmapDataset.origin``) is written beside the
     file as ``<name>.origin.json``; add it to every position to georeference the model.
     ``remove_floaters`` drops invisible and isolated splats (:func:`floater_mask`) from the file
-    only; the live model is unchanged. Returns how many splats were dropped."""
+    only; the live model is unchanged. ``keep_mask(means) -> bool[]`` crops the export further
+    (the viewer's clip box). Returns how many splats were dropped."""
     gaussians = pipeline.primitives.read()
     if len(gaussians) == 0:
         raise ValueError("pipeline has 0 gaussians; nothing to save")
@@ -67,6 +68,9 @@ def save_ply(pipeline: TrainingPipeline, path: str | Path,
     keep = None
     if remove_floaters:
         keep = floater_mask(gaussians["mean"], gaussians["opacity"])
+    if keep_mask is not None:
+        crop = np.asarray(keep_mask(np.asarray(gaussians["mean"], dtype=np.float64)), dtype=bool)
+        keep = crop if keep is None else keep & crop
     if keep is not None:
         removed = int(len(keep) - keep.sum())
         gaussians = gaussians[keep]
