@@ -64,6 +64,8 @@ class RegularizationConfig:
     """Per-primitive opacity/scale regularization weights."""
     opacity_weight: float = 0.0
     scale_weight: float = 0.0
+    anisotropy_weight: float = 0.0
+    max_anisotropy: float = 10.0
 
 
 @dataclass(frozen=True)

@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import math
+
 import slangpy as spy
 
 from trainer.backend.compute.gpu import CommandRecorder
@@ -29,7 +31,7 @@ class Regularizer(ComputePass):
 
     def record(self) -> None:
         config = self.config
-        if config.opacity_weight <= 0 and config.scale_weight <= 0:
+        if config.opacity_weight <= 0 and config.scale_weight <= 0 and config.anisotropy_weight <= 0:
             return
         grads = self._gradients.params
         self._dispatch(self._k.regularization, "regularization",
@@ -42,4 +44,6 @@ class Regularizer(ComputePass):
             grad_log_scale_z=grads["log_scale_z"].storage,
             cluster_visible=self._cluster_visible.storage,
             w_opacity=config.opacity_weight,
-            w_scale=config.scale_weight)
+            w_scale=config.scale_weight,
+            w_anisotropy=config.anisotropy_weight,
+            log_max_anisotropy=math.log(max(config.max_anisotropy, 1.0)))

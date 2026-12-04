@@ -58,6 +58,8 @@ EXPECTED_DEFAULTS = {
     "reset_every": 1200,
     "opacity_reg": 0.0,
     "scale_reg": 0.0,
+    "anisotropy_reg": 0.0,
+    "max_anisotropy": 10.0,
     "w_alpha": 0.0,
     "lambda_ssim": 0.3,
     "max_splats": 2_600_000,

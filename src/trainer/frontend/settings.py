@@ -312,6 +312,17 @@ SETTINGS: tuple[Setting, ...] = (
                  "per megapixel of the training image. Such splats barely change "
                  "any image. 0 = off.",
             minimum=0.0, maximum=50.0, speed=0.01, fmt="%.2f", note="0 = off"),
+    Setting("anisotropy_reg", "needle suppression", "densify", float, default=0.0,
+            about="Penalizes splats stretched beyond the max elongation: big models fake texture "
+                  "with needle splats that streak from new viewpoints. Experimental; 0 = off.",
+            help="weight of the elongation regularizer w * mean(max(0, log(s_max/s_min) - "
+                 "log(--max-anisotropy))) on the splat log-scales. Experimental; 0 = off.",
+            minimum=0.0, maximum=10.0, speed=0.01, fmt="%.2f", note="0 = off"),
+    Setting("max_anisotropy", "max elongation", "densify", float, default=10.0,
+            about="Longest-to-shortest axis ratio a splat may reach before needle suppression "
+                  "pulls it back.",
+            help="axis ratio (longest / shortest scale) allowed before --anisotropy-reg applies.",
+            minimum=1.5, maximum=100.0, speed=0.1, fmt="%.1f"),
     Setting("prune_blend_from", "blend-weight prune from iter", "perf", int,
             about="Iteration where that pruning starts; 0 = one pass at the last densify "
                   "step (12% faster, same quality). From 1000: 27% faster, -0.04 dB.",
