@@ -178,7 +178,7 @@ def run_post_training(
         ply_path = run_dir / "output.ply"
         progress("writing the .ply", 0.92)
         checkpoint()
-        removed = save_ply(pipeline, ply_path,
+        removed = save_ply(pipeline, ply_path, origin=getattr(scene, "origin", None),
                            remove_floaters=bool(getattr(args, "export_cleanup", False)))
         print(f"saved ply:               {ply_path}"
               + (f" ({removed:,} floaters removed)" if removed else ""))

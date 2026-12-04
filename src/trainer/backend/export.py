@@ -4,12 +4,19 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
 
 from trainer.backend.render.pipeline import TrainingPipeline
 from trainer.data.ply import write_gaussian_ply
+
+
+def origin_sidecar(path: str | Path) -> Path:
+    """Where a .ply's geo-offset is recorded (``model.ply`` -> ``model.origin.json``)."""
+    path = Path(path)
+    return path.with_name(path.stem + ".origin.json")
 
 
 MIN_VISIBLE_ALPHA = 1.0 / 255.0
@@ -38,10 +45,14 @@ def floater_mask(means: np.ndarray, opacity_logits: np.ndarray, *, neighbours: i
     return keep
 
 
-def save_ply(pipeline: TrainingPipeline, path: str | Path, *,
+def save_ply(pipeline: TrainingPipeline, path: str | Path,
+             origin: tuple[float, float, float] | None = None, *,
              remove_floaters: bool = False) -> int:
     """Export the live gaussians as a 3DGS-format .ply (inverse of ``load_ply``).
 
+    Positions stay in the training frame: float32 cannot hold geo-referenced coordinates
+    (~1e6 m) precisely. A nonzero ``origin`` (``ColmapDataset.origin``) is written beside the
+    file as ``<name>.origin.json``; add it to every position to georeference the model.
     ``remove_floaters`` drops invisible and isolated splats (:func:`floater_mask`) from the file
     only; the live model is unchanged. Returns how many splats were dropped."""
     gaussians = pipeline.primitives.read()
@@ -64,4 +75,10 @@ def save_ply(pipeline: TrainingPipeline, path: str | Path, *,
     write_gaussian_ply(gaussians, path, features_rest=features_rest, filter_3d=footprints,
                        mip_kernel_size=config.kernel_size, active_sh_degree=pipeline.active_sh_degree,
                        natural_vignetting=pipeline.rasterizer.natural_vignetting)
+    sidecar = origin_sidecar(path)
+    if origin is not None and any(origin):
+        sidecar.write_text(json.dumps({"origin": [float(v) for v in origin],
+                                       "note": "add to every splat position to georeference"}))
+    else:
+        sidecar.unlink(missing_ok=True)
     return removed

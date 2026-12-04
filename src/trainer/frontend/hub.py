@@ -388,10 +388,14 @@ class TrainingHub:
         state.notify(f"Training failed while {what}", ERROR)
         report_exception(f"[hub] {what} failed", error, state)
 
+    def _scene_origin(self):
+        scene = getattr(self.app, "_sceneContext", None)
+        return getattr(getattr(scene, "colmapScene", None), "origin", None)
+
     def _hub_export_ply(self) -> bool:
         """Choose a destination before downloading the trained model from the GPU."""
         from slangpy import platform
-        from trainer.backend.export import save_ply
+        from trainer.backend.export import origin_sidecar, save_ply
 
         state = self.app._viewer.state
         if self.app.pipeline is None:
@@ -424,10 +428,15 @@ class TrainingHub:
                 setup = getattr(state, "setup", None)
                 cleanup = (bool(setup.get("export_cleanup")) if setup is not None
                            else bool(getattr(self.app.args, "export_cleanup", False)))
-                removed = save_ply(self.app._pipeline, pending, remove_floaters=cleanup)
+                removed = save_ply(self.app._pipeline, pending, origin=self._scene_origin(),
+                                   remove_floaters=cleanup)
                 if removed:
                     state.log(f"left {removed:,} splats out of the export")
                 pending.replace(path)
+                if origin_sidecar(pending).exists():
+                    origin_sidecar(pending).replace(origin_sidecar(path))
+                else:
+                    origin_sidecar(path).unlink(missing_ok=True)
         except Exception as error:                     # noqa: BLE001
             state.result_failed(f"Could not write {path}: {error}")
             state.notify("Export failed", ERROR)
