@@ -1282,9 +1282,14 @@ def host_memory_bytes() -> int | None:
 
 
 def main() -> None:
+    from trainer.frontend.reporting import crash_log
     app: TrainingApplication = TrainingApplication.from_cli()
-    with ErrorLog(app.paths.root / "errors.log") as errors:
+    session = crash_log.begin_session()
+    session.log.write_text(crash_log.header(), encoding="utf-8")
+    with ErrorLog(session.log, previous_crash=session.previous_crash) as errors:
         app.error_log = errors
+        crash_log.install_exception_hooks()
+        print(f"[diagnostics] run folder: {app.paths.root}", flush=True)
         try:
             if app.args.hub:
                 from trainer.frontend.hub import TrainingHub
@@ -1295,6 +1300,7 @@ def main() -> None:
             state = app.viewer.state if app.viewer is not None else None
             report_exception("Application failed", error, state)
             raise SystemExit(1) from None
+    crash_log.end_session()
 
 
 if __name__ == "__main__":

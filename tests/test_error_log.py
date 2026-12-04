@@ -161,12 +161,20 @@ def test_main_installs_capture_before_device_setup_and_keeps_failure_exit_code(
     monkeypatch.setattr(TrainingHub, "run", lambda self: fail_during_setup())
     app.start_training = fail_during_setup
     monkeypatch.setattr(app_module.TrainingApplication, "from_cli", lambda: app)
+    from trainer.frontend.reporting import crash_log
+    logs = tmp_path / "logs"
+    monkeypatch.setattr(crash_log, "LOG_DIR", logs)
+    monkeypatch.setattr(threading, "excepthook", threading.excepthook)
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
     with pytest.raises(SystemExit) as result:
         app_module.main()
     assert result.value.code == 1
-    text = (tmp_path / "errors.log").read_text(encoding="utf-8")
+    (log,) = logs.glob("perf-gs_*.log")
+    text = log.read_text(encoding="utf-8")
+    assert "=== PERF-GS session" in text
     assert "native GPU setup failed" in text
     assert "RuntimeError: VK_ERROR_INITIALIZATION_FAILED" in text
+    assert crash_log.begin_session(logs).previous_crash == log.resolve()
 
 
 def test_hub_failure_reports_to_existing_diagnostics_panel(tmp_path, capfd):

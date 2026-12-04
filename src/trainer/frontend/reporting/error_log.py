@@ -21,7 +21,9 @@ from trainer.frontend.viewer.session import LOG_CAPACITY, Session
 def report_exception(context: str, error: BaseException,
                      state: Session | None = None) -> None:
     """Keep caught failures visible as well as recording their full traceback."""
+    import time
     message = f"[error] {context}: {type(error).__name__}: {error}"
+    print(f"[{time.strftime('%H:%M:%S')}]", end=" ", file=sys.stderr)
     print(message, file=sys.stderr, flush=True)
     traceback.print_exception(type(error), error, error.__traceback__, file=sys.stderr)
     if state is not None:
@@ -34,8 +36,9 @@ class ErrorLog:
     fd 2 goes straight to the file (a pipe would lose its unread tail on abort);
     the forwarding thread only feeds the live terminal/panel."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, previous_crash: Path | None = None) -> None:
         self.path = path.resolve()
+        self.previous_crash = previous_crash
         self._state: Session | None = None
         self._lines: deque[str] = deque(maxlen=LOG_CAPACITY)
         self._lock = threading.RLock()
@@ -83,6 +86,12 @@ class ErrorLog:
         with self._lock:
             self._state = state
             state.log(f"[diagnostics] error log: {self.path}")
+            if self.previous_crash is not None:
+                from trainer.frontend.viewer.session import WARN
+                state.notify("The last session ended unexpectedly; see the diagnostics log", WARN)
+                state.log(f"[diagnostics] previous session did not exit cleanly: "
+                          f"{self.previous_crash}")
+                self.previous_crash = None
             for line in self._lines:
                 state.log(line)
             if self._lines:
