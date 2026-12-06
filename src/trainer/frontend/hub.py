@@ -326,7 +326,7 @@ class TrainingHub:
                     self.app.viewer.preview_points(scene.initial_points)
                 state.show_next_run_setup(scene is not None)
             elif command == "back_to_result" and state.snapshot().next_run_setup:
-                self.app.viewer.push_snapshot(self.app._pipeline)
+                self._show_result()
                 state.show_next_run_setup(False)
             elif command in ("browse", "new_dataset"):
                 from slangpy import platform
@@ -494,8 +494,8 @@ class TrainingHub:
             state.log(f"[refine] done; the model before refinement is kept at {refine.backup}")
             self.products.last_refine_backup = refine.backup
         self.products.optimize_lod()
-        # The pipeline stays alive: Export writes it and the viewer keeps showing it.
         auto_export = self.app.paths.root / "output.ply"
+        self._release_saved_run()
         if (self.app.args.save_ply or self.app.args.compute_final_metrics) and auto_export.is_file():
             state.result_exported(str(auto_export.resolve()), auto_export.stat().st_size / 1024**2)
         what = "Detail refinement" if refine is not None else "Training"
@@ -503,6 +503,31 @@ class TrainingHub:
                      else f"{what} complete in "
                           f"{format_duration(summary.wall_s)}", OK)
         state.log("Training finished")
+
+    def _show_result(self) -> None:
+        """Display the finished model again: from the trainer, or from its saved file once
+        the training buffers were released."""
+        if self.app.pipeline is not None:
+            self.app.viewer.push_snapshot(self.app._pipeline)
+        elif self.projects.model_file:
+            self.projects._show_model_file(Path(self.projects.model_file), announce=False)
+
+    def _release_saved_run(self) -> None:
+        """Free the finished run's training buffers once its model is saved to the project.
+
+        The viewer holds its own copy, and Export / refine / save read the saved .ply, so
+        keeping the trainer alive only took the VRAM the viewer needs for large models."""
+        self.projects.autosave.wait_model()
+        model = self.projects.model_file
+        if self.projects.model_live or not model or not Path(model).is_file():
+            return
+        self.app.viewer.suspend_rendering()
+        try:
+            self.app._release_run_resources()
+        finally:
+            self.app.viewer.resume_rendering()
+        self.app._viewer.state.log("[hub] training buffers released; the model is read from "
+                                   f"{Path(model).name}")
 
     def _hub_request_refine(self) -> "str | None":
         """Check a refinement can run, prepare its seed and plan; the scene dir, or None.

@@ -1172,12 +1172,13 @@ class SceneToolsUI:
 
         imgui.separator_text("Big models")
         row("While moving")
-        _, ws.lod_moving = imgui.slider_float("##lodm", ws.lod_moving, 0.05, 1.0, "draw %.2f of the splats")
+        _, ws.lod_moving = imgui.slider_float("##lodm", ws.lod_moving, 0.05, 1.0, "at least %.2f of the splats")
         row("At rest")
         _, ws.lod_static = imgui.slider_float("##lods", ws.lod_static, 0.05, 1.0, "draw %.2f")
         imgui.push_style_color(imgui.Col_.text.value, self._u32(*TEXT_DIM))
-        imgui.text_wrapped("Splats are ordered most-visible first, so the view stays fluid on "
-                           "models over 2M splats; the full model draws when you stop.")
+        imgui.text_wrapped("Splats are ordered most-visible first. On models over 2M splats, "
+                           "moving draws fewer only when frames miss the target FPS; the full "
+                           "model draws when you stop.")
         imgui.pop_style_color()
 
     def _measure_section(self) -> None:

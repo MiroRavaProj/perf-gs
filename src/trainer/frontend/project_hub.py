@@ -383,7 +383,8 @@ class ProjectController:
             self.app._viewer._viewer._rig.frame_scene()
             self.state.notify(f"Opened {path.name}", OK)
 
-    def _show_model_file(self, path: Path) -> bool:
+    def _show_model_file(self, path: Path, *, announce: bool = True) -> bool:
+        """Display a saved model; ``announce=False`` only redraws it (the result is unchanged)."""
         from trainer.data.ply import load_ply
         state = self.state
         if not path.is_file():
@@ -408,7 +409,8 @@ class ProjectController:
         finally:
             self.app.viewer.resume_rendering()
         state.end_activity()
-        state.result_loaded(str(path.resolve()), path.stat().st_size / 1024 ** 2, count)
+        if announce:
+            state.result_loaded(str(path.resolve()), path.stat().st_size / 1024 ** 2, count)
         self.model_shift = shift
         self.model_file = str(path.resolve())
         self.model_live = False

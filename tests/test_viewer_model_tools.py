@@ -142,25 +142,102 @@ def test_far_views_draw_fewer_splats_instead_of_growing_past_the_cap() -> None:
         def copy_from_numpy(self, data):
             self.values = np.asarray(data, np.uint32).copy()
 
+    from trainer.frontend.viewer.viewer import PREFIX_PAIR_EXP
+
     stats = _Stats()
     grown = []
+    cap = {"pairs": 1500}
+
+    def grow(_w, _h, pairs):
+        grown.append(pairs)
+        viewer._pipeline.max_sort_pairs = pairs
+
     viewer = SimpleNamespace(
         _pipeline=SimpleNamespace(max_sort_pairs=1000,
                                   buffers=SimpleNamespace(sort=SimpleNamespace(stats=stats))),
         _pair_fraction=1.0, _pair_warned=False, _lod_ready=True, _scene_dirty=threading.Event(),
-        _pair_cap=lambda: 1500, width=64, height=64, _explicit_sort_pairs=None,
-        state=SimpleNamespace(notify=lambda *_a: None),
-        _reallocate_keeping_splats=lambda w, h, pairs: grown.append(pairs))
+        _pair_cap=lambda: cap["pairs"], width=64, height=64, _explicit_sort_pairs=None,
+        _pair_probe_s=0.0, state=SimpleNamespace(notify=lambda *_a: None),
+        _reallocate_keeping_splats=grow, _prefix_fraction=Viewer._prefix_fraction)
+    viewer._grow_pairs = lambda want, need: Viewer._grow_pairs(viewer, want, need)
     check = Viewer._check_sort_overflow
 
     stats.values[:] = (1200, 1)
     assert check(viewer) and grown == [1500]
-    viewer._pipeline.max_sort_pairs = 1500
     stats.values[:] = (6000, 1)
     assert check(viewer) and grown == [1500]
-    assert viewer._pair_fraction == pytest.approx(0.85 * 1500 / 6000)
+    expected = (0.85 * 1500 / 6000) ** (1 / PREFIX_PAIR_EXP)
+    assert viewer._pair_fraction == pytest.approx(expected)
+    # A closer view: the prefix's pairs say every splat fits again.
     stats.values[:] = (200, 0)
     assert check(viewer) and viewer._pair_fraction == 1.0
     stats.values[:] = (800, 0)
     assert not check(viewer)
     assert stats.values.tolist() == [0, 0]
+
+
+def test_a_reduced_view_grows_back_when_vram_is_freed() -> None:
+    """Training buffers released after the run: the next probe grows the sort buffer and
+    draws every splat again instead of staying on the coarse prefix."""
+    import threading
+    from types import SimpleNamespace
+
+    class _Stats:
+        values = np.zeros(2, np.uint32)
+
+        def to_numpy(self):
+            return self.values.copy()
+
+        def copy_from_numpy(self, data):
+            self.values = np.asarray(data, np.uint32).copy()
+
+    stats = _Stats()
+    viewer = SimpleNamespace(
+        _pipeline=SimpleNamespace(max_sort_pairs=1000,
+                                  buffers=SimpleNamespace(sort=SimpleNamespace(stats=stats))),
+        _pair_fraction=0.2, _pair_warned=True, _lod_ready=True, _scene_dirty=threading.Event(),
+        _pair_cap=lambda: 10_000, width=64, height=64, _explicit_sort_pairs=None,
+        _pair_probe_s=0.0, state=SimpleNamespace(notify=lambda *_a: None),
+        _prefix_fraction=Viewer._prefix_fraction)
+
+    def grow(_w, _h, pairs):
+        viewer._pipeline.max_sort_pairs = pairs
+
+    viewer._reallocate_keeping_splats = grow
+    viewer._grow_pairs = lambda want, need: Viewer._grow_pairs(viewer, want, need)
+    stats.values[:] = (900, 0)
+    assert Viewer._check_sort_overflow(viewer)
+    assert viewer._pipeline.max_sort_pairs > 1000
+    assert viewer._pair_fraction == 1.0
+
+
+def test_moving_keeps_every_splat_while_frames_are_fast() -> None:
+    """Big models used to drop to 35% of their splats on every move, however fast the GPU;
+    now the count only falls when frames miss the target, after a small resolution cut."""
+    from types import SimpleNamespace
+
+    from trainer.frontend.viewer.viewer import MOVING_SCALE_FLOOR, Rect
+
+    settings = SimpleNamespace(render_scale=1.0, adaptive=True, target_fps=60)
+    viewer = SimpleNamespace(view_settings=settings, workspace=SimpleNamespace(lod_moving=0.35),
+                             _adaptive_scale=1.0, _moving_lod=1.0, _scene_cost_ms=8.0)
+    viewer._full_scale = lambda: Viewer._full_scale(viewer)
+    view = Rect(0.0, 0.0, 1000.0, 500.0)
+
+    (w, _h), scale = Viewer._render_size(viewer, view, moving=True)
+    assert scale == 1.0 and w == 1000
+    assert Viewer._moving_fraction(viewer) == 1.0
+
+    viewer._scene_cost_ms = 40.0
+    for _ in range(40):
+        Viewer._render_size(viewer, view, moving=True)
+        if viewer._moving_lod < 1.0:
+            break
+    assert viewer._adaptive_scale == pytest.approx(MOVING_SCALE_FLOOR)
+    assert viewer._moving_lod < 1.0
+    for _ in range(40):
+        Viewer._render_size(viewer, view, moving=True)
+    assert Viewer._moving_fraction(viewer) == pytest.approx(0.35)
+
+    settings.adaptive = False
+    assert Viewer._moving_fraction(viewer) == 0.35

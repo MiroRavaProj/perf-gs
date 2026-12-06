@@ -162,7 +162,8 @@ def test_next_run_setup_previews_original_points_and_back_restores_model(monkeyp
         return bool(command)
     viewer = SimpleNamespace(state=state, is_alive=alive,
                              preview_points=events.append, push_snapshot=events.append)
-    hub = TrainingHub(SimpleNamespace(viewer=viewer, _viewer=viewer, _pipeline="trained model"))
+    hub = TrainingHub(SimpleNamespace(viewer=viewer, _viewer=viewer, pipeline="trained model",
+                                     _pipeline="trained model"))
     monkeypatch.setattr(hub, "_cached_colmap", lambda path: SimpleNamespace(initial_points="point cloud"))
     monkeypatch.setattr(hub_module.time, "sleep", lambda seconds: None)
     hub._hub_choose_scene(None)
@@ -277,3 +278,43 @@ def test_reveal_folder_dispatches_per_platform(tmp_path, monkeypatch):
     monkeypatch.setattr(hub_module.shutil, "which", lambda _tool: None)
     with pytest.raises(OSError, match="xdg-open"):
         hub_module._reveal_folder(tmp_path)
+
+
+@pytest.mark.parametrize("saved", [True, False])
+def test_finished_run_frees_its_training_buffers_once_the_model_is_saved(tmp_path, saved):
+    """The kept trainer held most of the VRAM, so the viewer could not grow its sort buffer
+    and drew large models coarsely; once the model is on disk nothing needs the trainer."""
+    model = tmp_path / "scene.model.ply"
+    if saved:
+        model.write_bytes(b"ply")
+    events = []
+    hub = SimpleNamespace(
+        projects=SimpleNamespace(autosave=SimpleNamespace(wait_model=lambda: events.append("wait")),
+                                 model_file=str(model), model_live=not saved),
+        app=SimpleNamespace(
+            viewer=SimpleNamespace(suspend_rendering=lambda: events.append("suspend"),
+                                   resume_rendering=lambda: events.append("resume")),
+            _release_run_resources=lambda: events.append("release"),
+            _viewer=SimpleNamespace(state=SimpleNamespace(log=lambda _text: None))))
+    TrainingHub._release_saved_run(hub)
+    expected = ["wait", "suspend", "release", "resume"] if saved else ["wait"]
+    assert events == expected
+
+
+def test_back_to_result_reloads_the_saved_model_after_the_trainer_was_freed(tmp_path):
+    """Going back from the next-run setup pushed a snapshot of the freed trainer (crash)."""
+    model = tmp_path / "scene.model.ply"
+    shown = []
+    hub = SimpleNamespace(
+        app=SimpleNamespace(pipeline=None,
+                            viewer=SimpleNamespace(push_snapshot=lambda p: shown.append(p))),
+        projects=SimpleNamespace(
+            model_file=str(model),
+            _show_model_file=lambda path, announce: shown.append((path, announce))))
+    TrainingHub._show_result(hub)
+    assert shown == [(model, False)]
+
+    hub.app.pipeline = hub.app._pipeline = "trainer"
+    shown.clear()
+    TrainingHub._show_result(hub)
+    assert shown == ["trainer"]

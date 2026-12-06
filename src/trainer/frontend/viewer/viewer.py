@@ -224,8 +224,12 @@ class _Presenter:
 
 
 MAX_VIEWER_SORT_PAIRS = 150_000_000
-PAIR_BYTES = 88
 PAIR_VRAM_SHARE = 0.15
+# The first f of the splats in level-of-detail order emit about f**0.4 of a view's pairs: the
+# most visible splats are also the largest (measured on a 9.4M-splat survey model).
+PREFIX_PAIR_EXP = 0.4
+PAIR_PROBE_S = 1.0
+MOVING_SCALE_FLOOR = 0.6
 
 
 class ViewerMemoryError(RuntimeError):
@@ -333,6 +337,9 @@ class Viewer:
         self._has_data = False
         self._pair_warned = False
         self._pair_fraction = 1.0
+        self._pair_probe_s = 0.0
+        self._moving_lod = 1.0
+        self._scene_reduced = False
         self._snapshot_warned = False
         self._compare: TrainingPipeline | None = None
         self._compare_data: dict | None = None
@@ -461,7 +468,27 @@ class Viewer:
             measured = None
         if measured is None:
             return limit
-        return int(min(limit, PAIR_VRAM_SHARE * measured[0] // PAIR_BYTES))
+        return int(min(limit, PAIR_VRAM_SHARE * measured[0] // self._pair_bytes()))
+
+    def _pair_bytes(self) -> int:
+        """GPU bytes one more sort pair costs (sort keys/values, their ping-pong copies, buckets)."""
+        step = 1_000_000
+        base = self._pipeline_bytes(self.max_splats, self.width, self.height, step)
+        return max(1, (self._pipeline_bytes(self.max_splats, self.width, self.height,
+                                            2 * step) - base) // step)
+
+    @staticmethod
+    def _prefix_fraction(room: float, need: int) -> float:
+        """Largest level-of-detail prefix whose pairs fit in ``room`` when all splats need ``need``."""
+        if need <= room:
+            return 1.0
+        return max(0.02, (room / max(1, need)) ** (1.0 / PREFIX_PAIR_EXP))
+
+    def _grow_pairs(self, want: int, need: int) -> None:
+        self._reallocate_keeping_splats(self.width, self.height, want)
+        self._explicit_sort_pairs = want
+        print(f"[Viewer] sort buffer grown to {want:,} pairs (frame needed {need:,})")
+        self._scene_dirty.set()
 
     def _check_sort_overflow(self) -> bool:
         """Keep the last frame's tile pairs within the sort buffer; True if it must redraw.
@@ -470,29 +497,39 @@ class Viewer:
         splats: zooming out over a large model clipped its background. The buffer grows up to
         :meth:`_pair_cap`; past that, a model in level-of-detail order draws only its most
         visible splats in such views (:attr:`_pair_fraction`), so the whole scene still shows
-        and the VRAM stays bounded. Zooming back in restores every splat.
+        and the VRAM stays bounded. While reduced, it keeps checking whether every splat fits
+        again (a closer view, or VRAM freed by the finished training run).
         """
         stats = self._pipeline.buffers.sort.stats
         peak, overflows = (int(v) for v in stats.to_numpy().view(np.uint32)[:2])
         stats.copy_from_numpy(np.zeros(2, dtype=np.uint32))
         current = self._pipeline.max_sort_pairs
         fraction = self._pair_fraction
-        need = int(peak / max(fraction, 1e-3))
+        need = int(peak / max(fraction, 1e-3) ** PREFIX_PAIR_EXP)
         if not overflows:
-            if fraction < 1.0 and need < 0.7 * current:
-                self._pair_fraction = min(1.0, 0.85 * current / max(1, need))
+            if fraction >= 1.0:
+                return False
+            now = time.monotonic()
+            if need > 0.85 * current and now - self._pair_probe_s >= PAIR_PROBE_S:
+                self._pair_probe_s = now
+                want = min(self._pair_cap(), int(need * 1.25))
+                if want > current:
+                    self._grow_pairs(want, need)
+                    current = want
+            better = self._prefix_fraction(0.85 * current, need)
+            if better > fraction + 0.01:
+                self._pair_fraction = better
                 self._scene_dirty.set()
                 return True
             return False
         want = min(self._pair_cap(), max(int(need * 1.25), current * 3 // 2))
         if want > current:
-            self._reallocate_keeping_splats(self.width, self.height, want)
-            self._explicit_sort_pairs = want
-            print(f"[Viewer] sort buffer grown to {want:,} pairs (frame needed {need:,})")
-            self._scene_dirty.set()
+            self._grow_pairs(want, need)
             return True
         if self._lod_ready:
-            self._pair_fraction = max(0.02, min(1.0, 0.85 * current / max(1, need)))
+            self._pair_fraction = min(0.9 * fraction,
+                                      self._prefix_fraction(0.85 * current, need))
+            self._pair_fraction = max(0.02, self._pair_fraction)
             if not self._pair_warned:
                 self._pair_warned = True
                 print(f"[Viewer] far view needs {need:,} sort pairs; drawing the most visible "
@@ -588,10 +625,18 @@ class Viewer:
         ws = self.workspace
         frac = ws.lod_static * self._pair_fraction
         if moving and n > LOD_MIN_SPLATS:
-            frac *= ws.lod_moving
+            frac *= self._moving_fraction()
         if frac >= 0.999:
             return None
         return max(1, min(n, int(n * frac)))
+
+    def _moving_fraction(self) -> float:
+        """Share of the splats drawn while the camera moves: all of them unless frames get
+        slow (adaptive), never below the user's "while moving" floor."""
+        floor = float(self.workspace.lod_moving)
+        if not self.view_settings.adaptive:
+            return floor
+        return max(floor, self._moving_lod)
 
     def read_model(self) -> dict | None:
         """The displayed model as a load_ply-style dict (for LOD reordering)."""
@@ -1138,6 +1183,9 @@ class Viewer:
                 tuple(np.round(cam.up, 7)), round(self._rig.fovy, 4), self._rig.index,
                 int(viewport.w), int(viewport.h))
 
+    def _full_scale(self) -> float:
+        return max(0.1, min(1.0, float(self.view_settings.render_scale)))
+
     def _render_size(self, viewport: Rect, moving: bool) -> tuple[tuple[int, int], float]:
         """Pixels to rasterize for ``viewport``, and the resolution scale they represent."""
         settings = self.view_settings
@@ -1146,10 +1194,22 @@ class Viewer:
         if moving and settings.adaptive:
             target_ms = 1000.0 / max(10.0, float(settings.target_fps))
             cost = self._scene_cost_ms
-            if cost > target_ms * 0.9:
-                self._adaptive_scale = max(ADAPTIVE_MIN, self._adaptive_scale * 0.82)
-            elif cost < target_ms * 0.55:
-                self._adaptive_scale = min(1.0, self._adaptive_scale * 1.06)
+            floor = float(self.workspace.lod_moving)
+            if cost > target_ms:
+                # Lower the resolution a little first, then the splat count, then the rest.
+                if self._adaptive_scale > MOVING_SCALE_FLOOR:
+                    self._adaptive_scale = max(MOVING_SCALE_FLOOR, self._adaptive_scale * 0.82)
+                elif self._moving_lod > floor:
+                    self._moving_lod = max(floor, self._moving_lod * 0.8)
+                else:
+                    self._adaptive_scale = max(ADAPTIVE_MIN, self._adaptive_scale * 0.82)
+            elif cost < target_ms * 0.7:
+                if self._adaptive_scale < MOVING_SCALE_FLOOR:
+                    self._adaptive_scale = min(1.0, self._adaptive_scale * 1.06)
+                elif self._moving_lod < 1.0:
+                    self._moving_lod = min(1.0, self._moving_lod * 1.1)
+                else:
+                    self._adaptive_scale = min(1.0, self._adaptive_scale * 1.06)
             scale = base * self._adaptive_scale
         w = max(16, int(round(viewport.w * scale)))
         h = max(16, int(round(viewport.h * scale)))
@@ -1430,6 +1490,8 @@ class Viewer:
                         enc.write_timestamp(pool, 1)
                     self._scene_dirty.clear()
                     self._last_scene_s = now
+                    self._scene_reduced = moving and (lod != self._lod_count(False)
+                                                      or scale < self._full_scale() - 1e-3)
                     self._scene_size, self._scene_scale = (rw, rh), scale
                     self._camera_signature = self._camera_state(viewport)
                     rendered = True
@@ -1460,8 +1522,9 @@ class Viewer:
                             gpu_clock["pool"] = None
                     if cost is None:
                         cost = (time.perf_counter() - t0) * 1000.0
-                    self._scene_cost_ms = (cost if self._scene_cost_ms == 0.0
-                                           else 0.7 * self._scene_cost_ms + 0.3 * cost)
+                    # The last frame's own cost: a smoothed one lags behind each cut, so the
+                    # controller kept lowering the quality frames after it was fast enough.
+                    self._scene_cost_ms = cost
                     try:
                         self._check_sort_overflow()
                     except Exception as exc:
@@ -1543,8 +1606,7 @@ class Viewer:
                     self.workspace.update_hover()
                 signature = self._camera_state(viewport)
                 self._camera_moving = (signature != self._camera_signature) or nav.pending
-                if (not self._camera_moving and self._has_data
-                        and self._scene_scale < max(0.1, min(1.0, self.view_settings.render_scale)) - 1e-3):
+                if not self._camera_moving and self._has_data and self._scene_reduced:
                     self.invalidate_scene()
                 view.sample()   # the frame's single, consistent state snapshot
 
