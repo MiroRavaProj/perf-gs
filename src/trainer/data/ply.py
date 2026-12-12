@@ -32,7 +32,7 @@ def _mip_metadata(comments, verts, opacity_logits, rest_floats):
     if len(headers) != 1 or len(headers[0]) != 2 or "filter_3D" not in verts.dtype.names:
         raise ValueError("Invalid Gaussian PLY Mip metadata")
     kernel, degree = float(headers[0][0]), int(headers[0][1])
-    footprint = np.asarray(verts["filter_3D"], dtype=np.float32)
+    footprint = np.array(verts["filter_3D"], dtype=np.float32)
     if (not np.isfinite(kernel) or kernel < 0 or degree < 0 or degree > 3
             or ((degree + 1)**2 - 1) * 3 > rest_floats or not np.all(np.isfinite(footprint))
             or np.any(footprint < 0)):
@@ -84,7 +84,7 @@ def load_ply(path: str | Path) -> dict[str, np.ndarray | float | None]:
     if np.any(quat_norms < 1e-8):
         raise ValueError(f"ply {path}: {(quat_norms < 1e-8).sum()} zero quaternions")
 
-    opacity_logit = np.asarray(verts["opacity"], dtype=np.float32)
+    opacity_logit = np.array(verts["opacity"], dtype=np.float32)
     opacity = 1.0 / (1.0 + np.exp(-opacity_logit))
 
     f_dc = np.stack(

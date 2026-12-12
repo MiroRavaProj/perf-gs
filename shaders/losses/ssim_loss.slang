@@ -61,7 +61,8 @@ void ssimComputeMaps(
     RWTexture2D<float4> ssim_m1,
     RWTexture2D<float4> ssim_m2,
     RWTexture2D<float4> ssim_m3,
-    uniform uint2 frame_dim)
+    uniform uint2 frame_dim,
+    uniform float w_alpha)
 {
     uint t = gtid.y * TILE + gtid.x;
     for (uint i = t; i < APRON_TEXELS; i += THREADS)
@@ -70,8 +71,12 @@ void ssimComputeMaps(
         float3 x = float3(0.0), y = float3(0.0);   // zero padding
         if (insideFrame(q, frame_dim))
         {
-            x = output_image[uint2(q)].rgb;
-            y = target_image[uint2(q)].rgb;
+            float4 target = target_image[uint2(q)];
+            if (w_alpha > 0.0 || target.a > 0.0)   // else a pixel to ignore
+            {
+                x = output_image[uint2(q)].rgb;
+                y = target.rgb;
+            }
         }
         [unroll] for (uint c = 0; c < 3; c++)
         {
@@ -248,6 +253,11 @@ void ssimGradient(
 
     float4 rendered = output_image[p];
     float4 target = target_image[p];
+    if (w_alpha <= 0.0 && target.a == 0.0)
+    {
+        dL_dC[p] = float4(0.0);
+        return;
+    }
     float3 x = rendered.rgb;
     float3 y = target.rgb;   // sRGB, no linearization
 

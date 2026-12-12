@@ -127,6 +127,15 @@ def _projection_matrix(fx: float, fy: float, cx: float, cy: float,
     return M
 
 
+def far_plane(cameras: np.ndarray, points: np.ndarray, extent: float) -> float:
+    """Far clip of the training cameras: beyond every point and camera with room to spare, so
+    high flights (ground more than 100 units below the camera) are never culled."""
+    pts = np.vstack([np.asarray(cameras, dtype=np.float64).reshape(-1, 3),
+                     np.asarray(points, dtype=np.float64).reshape(-1, 3)])
+    diag = float(np.linalg.norm(np.ptp(pts, axis=0))) if len(pts) else 0.0
+    return max(100.0, 4.0 * diag, 10.0 * extent)
+
+
 def _srgb_colors_to_sh0(srgb: np.ndarray) -> np.ndarray:
     return ((srgb - 0.5) / _SH_C0).astype(np.float32)
 
@@ -310,6 +319,7 @@ def load_colmap(
     scene_extent = (float(np.linalg.norm(cam_positions - cam_centroid, axis=1).max()) * 1.1
                     if len(cam_positions) else 1.0)
     origin = recentre_origin(cam_centroid, scene_extent)
+    z_far = far_plane(cam_positions, pts3d, scene_extent)
     if origin.any():
         print(f"[colmap] geo-referenced coordinates (camera centroid {cam_centroid.round(1).tolist()}): "
               f"training in a frame shifted by that centroid for float32 precision.", flush=True)
@@ -328,7 +338,7 @@ def load_colmap(
         proj = _projection_matrix(
             fx=cam["fx"] * sx, fy=cam["fy"] * sy,
             cx=cam["cx"] * sx, cy=cam["cy"] * sy,
-            width=width, height=height,
+            width=width, height=height, z_far=z_far,
         )
         camera = Camera(
             view_matrix=view.astype(np.float32),

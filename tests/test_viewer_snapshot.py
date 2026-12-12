@@ -205,6 +205,7 @@ def test_showing_raw_points_clears_only_the_live_mip_filter():
         footprints[:len(values)] = values
     buffers.primitive.filter_3d.storage.copy_from_numpy = upload
     viewer._pipeline.set_gaussians = lambda **kwargs: None
+    viewer._rank_by_importance = lambda means: None
     count = 3
     points = {key: np.ones((count, lanes), dtype=np.float32)
               for key, lanes in (("means", 3), ("log_scales", 3), ("rot_quats", 4), ("color_logits", 3))}

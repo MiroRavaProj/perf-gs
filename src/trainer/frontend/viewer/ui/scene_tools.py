@@ -146,7 +146,7 @@ class SceneToolsUI:
                                   len(ws.views) >= 2):
             ws.stop_tour() if ws.tour >= 0 else ws.start_tour()
         imgui.separator()
-        if imgui.menu_item_simple(_label(I("CROP"), "Clip box"), None, ws.clip.enabled):
+        if imgui.menu_item_simple(_label(I("CROP"), "Region"), None, ws.clip.enabled):
             self._toggle_clip()
         if imgui.menu_item_simple(_label(I("MAP"), "Minimap"), None, ws.map.visible):
             ws.map.visible = not ws.map.visible
@@ -177,6 +177,12 @@ class SceneToolsUI:
         ws.clip_edit = True
         self._changed()
 
+    def _edit_region(self) -> None:
+        ws = self.ws
+        ws.clip_edit = not ws.clip_editing
+        ws.clip.enabled = True
+        self._changed()
+
     def _toggle_clip(self) -> None:
         ws = self.ws
         if not ws.clip.enabled and not np.any(ws.clip.half != 1.0):
@@ -192,6 +198,8 @@ class SceneToolsUI:
         from imgui_bundle import imgui
         vp = self.st._viewport
         self._shown = bool(info.has_data and vp.w >= 120 and vp.h >= 120)
+        if vp.w >= 120 and vp.h >= 120:
+            self._survey_cameras(imgui.get_background_draw_list(), vp)
         if not self._shown:
             self.hovering_map = False
             return
@@ -255,7 +263,9 @@ class SceneToolsUI:
             for icon, on, tip, action in (
                     ("IMAGES", ws.inspect, "Photo inspector: click the model to see the photos "
                      "of that spot", self._toggle_inspect),
-                    ("CROP", ws.clip.enabled, "Clip box: hide everything outside it", self._toggle_clip),
+                    ("CROP", ws.clip_editing if ws.region else ws.clip.enabled,
+                     "Adjust the region" if ws.region else "Region: hide everything outside it",
+                     self._edit_region if ws.region else self._toggle_clip),
                     ("BOOKMARK", False, "Save this view (B)", lambda: ws.save_view()),
                     ("MAP", ws.map.visible, "Minimap",
                      lambda: setattr(ws.map, "visible", not ws.map.visible))):
@@ -541,13 +551,63 @@ class SceneToolsUI:
 
     def _camera_eyes(self) -> np.ndarray:
         rig = self.ws.rig
-        key = id(rig.sets)
+        survey = self.ws.survey
+        extra = survey.cameras()[0] if survey is not None and survey.show_cameras else None
+        key = (id(rig.sets), id(survey), 0 if extra is None else len(extra))
         if self._cam_cache is None or self._cam_cache[0] != key:
             from trainer.frontend.viewer.camera import camera_pose
             eyes = [camera_pose(c.view_matrix)[0] for s in rig.sets for _, c in s.cameras]
             names = [n for s in rig.sets for n, _ in s.cameras]
-            self._cam_cache = (key, np.asarray(eyes, dtype=np.float64).reshape(-1, 3), names)
+            eyes = np.asarray(eyes, dtype=np.float64).reshape(-1, 3)
+            if extra is not None and len(extra):
+                eyes = np.vstack([eyes, extra])
+                names = names + [""] * len(extra)
+            self._cam_cache = (key, eyes, names)
         return self._cam_cache[1]
+
+    def _survey_cameras(self, draw, vp) -> None:
+        """Every photo the survey has placed: a dot and a tick along its viewing direction."""
+        from imgui_bundle import imgui
+        from trainer.survey.status import CAMERA
+        survey = self.ws.survey
+        if survey is None or not survey.show_cameras:
+            return
+        eyes, dirs = survey.cameras()
+        if not len(eyes):
+            return
+        cam = self.ws.rig.cam
+        eye = np.asarray(cam.eye, dtype=np.float64)
+        r, u, f = (np.asarray(v, dtype=np.float64) for v in (cam.right, cam.up, cam.forward))
+        tan_half = math.tan(math.radians(self.ws.rig.fovy) * 0.5)
+        w, h = max(1.0, float(vp.w)), max(1.0, float(vp.h))
+        aspect = w / h
+
+        def screen(p):
+            d = p - eye
+            z = d @ f
+            ok = z > 1e-6
+            z = np.where(ok, z, 1.0)
+            x = vp.x + ((d @ r) / (z * tan_half * aspect) + 1.0) * 0.5 * w
+            y = vp.y + ((d @ u) / (z * tan_half) + 1.0) * 0.5 * h
+            return x, y, ok
+        x, y, ok = screen(eyes)
+        step = float(np.median(np.linalg.norm(np.diff(eyes, axis=0), axis=1))) if len(eyes) > 1 else 1.0
+        tx, ty, tok = screen(eyes + dirs * max(step, 1e-3) * 3.0)
+        ok &= (x > vp.x) & (x < vp.x + w) & (y > vp.y) & (y < vp.y + h)
+        sc = self.st.scale
+        dot, tick = self._u32(*CAMERA, 0.95), self._u32(*CAMERA, 0.55)
+        shown = np.flatnonzero(ok)
+        if len(shown) > 5000:
+            shown = shown[:: len(shown) // 5000 + 1]
+        for i in shown:
+            p = imgui.ImVec2(float(x[i]), float(y[i]))
+            if tok[i]:
+                dx, dy = float(tx[i] - x[i]), float(ty[i] - y[i])
+                n = math.hypot(dx, dy)
+                if n > 1e-3:
+                    k = min(n, 14.0 * sc) / n
+                    draw.add_line(p, imgui.ImVec2(p.x + dx * k, p.y + dy * k), tick, 1.2 * sc)
+            draw.add_circle_filled(p, 2.6 * sc, dot)
 
     def _camera_names(self) -> list[str]:
         self._camera_eyes()
@@ -827,7 +887,9 @@ class SceneToolsUI:
     def sections(self, view, info) -> None:
         if not info.has_data:
             return
-        self._refine_section(view)
+        ext = getattr(self.st, "extension", None)
+        if ext is None or not ext.active:
+            self._refine_section(view)
         self._measure_section()
         self._photos_section()
         self._products_section(view)
@@ -848,6 +910,12 @@ class SceneToolsUI:
                            default_open=False, summary=opts.resolution):
             return
         imgui.push_style_color(imgui.Col_.text.value, self._u32(*TEXT_DIM))
+        survey = ws.survey if ws.survey is not None and ws.survey.trained else None
+        if survey is not None:
+            names = {"2x": "3,200 pixels", "full": "Largest that fits"}
+            tiles = len(survey.engine.result.get("tiles") or []) or 1
+        else:
+            names = {"2x": "2x training resolution", "full": "Full resolution"}
         imgui.text_wrapped("Sharp from afar but soft up close? The model was trained on "
                            "downsampled photos. Refining continues it on sharper photos, "
                            "splitting splats where finer detail shows up.")
@@ -862,14 +930,13 @@ class SceneToolsUI:
             imgui.set_next_item_width(-1)
 
         row("Photos")
-        names = {"2x": "2x training resolution", "full": "Full resolution"}
         if imgui.begin_combo("##refres", names[opts.resolution]):
             for r in RESOLUTIONS:
                 if imgui.selectable(names[r], r == opts.resolution)[0]:
                     opts.resolution = r
             imgui.end_combo()
         row("Area")
-        regions = {"all": "Whole scene", "box": "Inside the clip box"}
+        regions = {"all": "Whole scene", "box": "Inside the region"}
         if imgui.begin_combo("##refregion", regions[opts.region]):
             for r, text in regions.items():
                 if imgui.selectable(text, r == opts.region)[0]:
@@ -880,23 +947,26 @@ class SceneToolsUI:
         if opts.region == "box":
             n, total = self._photos_seeing_box()
             imgui.push_style_color(imgui.Col_.text.value, self._u32(*TEXT_DIM))
-            imgui.text_wrapped(f"{n} of {total} photos see the box. Fewer photos: sharper "
+            imgui.text_wrapped(f"{n} of {total} photos see the region. Fewer photos: sharper "
                                "resolution fits in memory and the minutes go where you look."
-                               if total else "Turn on and place the clip box (Tools > Clip box).")
+                               if total else "Turn on and place the region (Tools > Region).")
             imgui.pop_style_color()
         row("Tiles")
         tiling = {"auto": "Automatic (fit RAM / VRAM)", "off": "Off (one pass)"}
-        if imgui.begin_combo("##refchunks", tiling.get(opts.chunks, tiling["auto"])):
-            for r, text in tiling.items():
-                if imgui.selectable(text, r == opts.chunks)[0]:
-                    opts.chunks = r
-            imgui.end_combo()
-        if imgui.is_item_hovered():
-            imgui.set_tooltip("When the sharper photos or the grown model would not fit in "
-                              "memory, refine the area tile by tile: each pass loads only the "
-                              "photos that see its tile and trains only its splats (plus a "
-                              "margin), then the tiles are stitched into one model.")
-        row("Steps")
+        if survey is not None:
+            imgui.text_unformatted(f"{tiles}, the survey's own")
+        else:
+            if imgui.begin_combo("##refchunks", tiling.get(opts.chunks, tiling["auto"])):
+                for r, text in tiling.items():
+                    if imgui.selectable(text, r == opts.chunks)[0]:
+                        opts.chunks = r
+                imgui.end_combo()
+            if imgui.is_item_hovered():
+                imgui.set_tooltip("When the sharper photos or the grown model would not fit in "
+                                  "memory, refine the area tile by tile: each pass loads only the "
+                                  "photos that see its tile and trains only its splats (plus a "
+                                  "margin), then the tiles are stitched into one model.")
+        row("Steps" if survey is None else "Steps per tile")
         changed, v = imgui.slider_int("##refsteps", int(opts.steps), 1000, 15000, "%d")
         if changed:
             opts.steps = int(round(v / 500.0) * 500)
@@ -914,7 +984,7 @@ class SceneToolsUI:
             self._request("refine_details")
         if imgui.is_item_hovered():
             imgui.set_tooltip("Continue training this model on sharper photos. The current "
-                              "model is kept as before_refine.ply in its run folder.")
+                              "model is kept in a before_refine.ply file.")
 
     def _photos_seeing_box(self) -> tuple[int, int]:
         """(photos that see the clip box, all photos), cached per box edit."""
@@ -1131,7 +1201,7 @@ class SceneToolsUI:
         _, o.ortho_max_px = imgui.slider_int("##omax", o.ortho_max_px, 1000, 30000, "%d px longest side")
         _, o.ortho_dem = imgui.checkbox("Elevation model (DEM, 32-bit heights)", o.ortho_dem)
         imgui.push_style_color(imgui.Col_.text.value, self._u32(*TEXT_DIM))
-        imgui.text_wrapped("GeoTIFF + world file (.tfw) in the survey CRS; covers the clip box "
+        imgui.text_wrapped("GeoTIFF + world file (.tfw) in the survey CRS; covers the region "
                            "when it is on, else the whole model.")
         imgui.pop_style_color()
         if st._button(_label(self._icon("MAP"), "Export orthophoto..."), enabled=idle):
@@ -1175,6 +1245,14 @@ class SceneToolsUI:
         _, ws.lod_moving = imgui.slider_float("##lodm", ws.lod_moving, 0.05, 1.0, "at least %.2f of the splats")
         row("At rest")
         _, ws.lod_static = imgui.slider_float("##lods", ws.lod_static, 0.05, 1.0, "draw %.2f")
+        row("In view")
+        capped, cap = imgui.slider_float("##viewcap", ws.view_cap / 1e6, 0.0, 30.0,
+                                         "at most %.0fM splats" if ws.view_cap else "no limit")
+        hid, ws.hide_floaters = imgui.checkbox("Hide floaters", ws.hide_floaters)
+        if capped:
+            ws.view_cap = int(round(cap)) * 1_000_000
+        if capped or hid:
+            ws._invalidate()
         imgui.push_style_color(imgui.Col_.text.value, self._u32(*TEXT_DIM))
         imgui.text_wrapped("Splats are ordered most-visible first. On models over 2M splats, "
                            "moving draws fewer only when frames miss the target FPS; the full "
@@ -1393,17 +1471,17 @@ class SceneToolsUI:
         from imgui_bundle import imgui
         st, ws = self.st, self.ws
         clip = ws.clip
-        if not st._section("Clip box", self._icon("CROP"), default_open=False,
-                           summary="on" if clip.enabled else ""):
+        if not st._section("Region", self._icon("CROP"), default_open=False,
+                           summary="adjusting" if ws.region and ws.clip_editing else "on" if clip.enabled else ""):
             return
-        changed, on = imgui.checkbox("Hide splats outside the box", clip.enabled)
+        changed, on = imgui.checkbox("Hide everything outside", clip.enabled)
         if changed:
             if on and not clip.enabled:
                 self._toggle_clip()
             else:
                 clip.enabled = on
                 self._changed()
-        changed, edit = imgui.checkbox("Edit with handles in the view and map", ws.clip_edit)
+        changed, edit = imgui.checkbox("Adjust with handles in the view and map", ws.clip_edit)
         if changed:
             ws.clip_edit = edit
         if ws.clip_editing:
@@ -1412,12 +1490,17 @@ class SceneToolsUI:
             imgui.text_wrapped("Drag the coloured dots to resize a side, the centre to move "
                                "(Shift: up/down), the yellow knob to rotate (Ctrl: 15° steps).")
             imgui.pop_style_color()
-        if st._button("Fit box to model"):
+        if ws.region:
+            if st._button("Automatic", tooltip="The default: the smallest turned rectangle "
+                          "around all the cameras, widened to hold the aligned points"):
+                ws.region.reset()
+                self._changed()
+        elif st._button("Fit to model"):
             pts = ws.points()
             if pts is not None and clip.fit(pts, ws.vertical()):
                 self._changed()
         imgui.same_line()
-        if st._button("Box around view", tooltip="Centre the box on the orbit pivot, sized to "
+        if st._button("Around the view", tooltip="Centre the region on the orbit pivot, sized to "
                       "what is on screen"):
             self._box_around_view()
         speed = float(max(np.max(clip.half), 1e-3)) * 0.005
@@ -1454,9 +1537,13 @@ class SceneToolsUI:
             clip.yaw_deg = float(yaw)
             clip.center = centre
             self._changed()
-        changed, v = imgui.checkbox("Crop exported .ply to the box", clip.export_crop)
+        changed, v = imgui.checkbox("Crop exported .ply to the region", clip.export_crop)
         if changed:
             clip.export_crop = v
+        if ws.region:
+            st._dim("Training, refining, the orthophoto and the surface model keep to the region, also "
+                    "while everything is shown. If you make it larger, train again to fill the new part.")
+            return
         st._dim("Slice off roofs or trees with Height, or isolate one site from a large model. "
                 "Rendering only: the model itself is unchanged.")
 

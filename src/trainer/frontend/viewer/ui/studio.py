@@ -39,13 +39,8 @@ from trainer.frontend.settings import (
 from trainer.frontend.viewer.session import (
     ERROR,
     INFO,
-    KIND_IMAGES,
-    KIND_NONE,
-    MATCHERS,
     OK,
     WARN,
-    DatasetState,
-    ToolsState,
     TrainingState,
     View,
     format_count,
@@ -105,14 +100,13 @@ class FrameInfo:
 
     fps: float = 0.0
     frame_ms: float = 0.0
-    scene_ms: float = 0.0
     render_size: tuple[int, int] = (0, 0)
     splats: int = 0
     has_data: bool = False
     nav_mode: str = ""
     moving: bool = False
     resolution_scale: float = 1.0
-    scene_age_s: float = 0.0
+    drawn: int = 0
     pivot_flash: float = 0.0
 
 
@@ -151,7 +145,6 @@ def _hex(value: int, a: float = 1.0) -> tuple[float, float, float, float]:
 
 ACCENT = _hex(0x4C8DFF)
 ACCENT_HOVER = _hex(0x6AA0FF)
-ACCENT_ACTIVE = _hex(0x3A78E6)
 TEXT = _hex(0xE6E8EC)
 TEXT_DIM = _hex(0x9097A3)
 TEXT_FAINT = _hex(0x5F6673)
@@ -229,7 +222,7 @@ class StudioUI:
                  setup: TrainingSetup | None, rig: CameraRig, commands: UiCommands,
                  settings: ViewportSettings, scale: float = 1.0, workspace=None,
                  request: Callable[[str], None] | None = None,
-                 recent: Callable[[], list[str]] | None = None) -> None:
+                 recent: Callable[[], list[str]] | None = None, extension=None) -> None:
         from imgui_bundle import imgui, implot
 
         self._device = device
@@ -241,6 +234,7 @@ class StudioUI:
         self.settings = settings
         self.scale = max(1.0, float(scale))
         self.sidebar_visible = True
+        self.extension = extension
         self._sidebar_w = self.SIDEBAR_W * self.scale
         self._show_shortcuts = False
         self._show_about = False
@@ -270,6 +264,10 @@ class StudioUI:
             self.scene_tools = SceneToolsUI(
                 self, workspace, request=request or (lambda _c: None),
                 invalidate=commands.invalidate, recent=recent or (lambda: []))
+        self.workflow = None
+        if hub and self.scene_tools is not None:
+            from trainer.frontend.viewer.ui.workflow import WorkflowUI
+            self.workflow = WorkflowUI(self)
 
 
     def _load_fonts(self) -> None:
@@ -386,7 +384,7 @@ class StudioUI:
     def wants_keyboard(self) -> bool:
         from imgui_bundle import imgui
         self._activate()
-        return bool(imgui.get_io().want_text_input)
+        return bool(imgui.get_io().want_text_input) or bool(self.extension and self.extension.covered)
 
     def cursor_shape(self) -> spy.CursorShape | None:
         """The cursor ImGui asks for while it owns the mouse (resize borders, text fields)."""
@@ -434,13 +432,29 @@ class StudioUI:
         status_h = self._status_bar(view, info, w, h)
         top, bottom = menu_h, h - status_h
         left = 0.0
+        ext = self.extension
+        if ext is not None and ext.full_page(self, top, bottom - top, w):
+            self._viewport = Rect(0.0, top, w, max(1.0, bottom - top))
+            self._confirm_modal(view)
+            self._toasts(view)
+            if self._show_about:
+                self._about_window()
+            return self._viewport
         if self.sidebar_visible:
             left = self._sidebar(view, info, top, bottom - top, w)
+        if ext is not None:
+            top += ext.view_bar(self, left, top, max(1.0, w - left))
         self._viewport = Rect(left, top, max(1.0, w - left), max(1.0, bottom - top))
 
-        self._viewport_overlays(view, info)
-        if self.scene_tools is not None:
-            self.scene_tools.viewport(view, info)
+        if ext is not None and ext.covered:
+            ext.flat_view(self)
+            self._toasts(view)
+        else:
+            self._viewport_overlays(view, info)
+            if self.scene_tools is not None:
+                self.scene_tools.viewport(view, info)
+            if ext is not None:
+                ext.overlays(self, info)
         self._confirm_modal(view)
         if self._show_shortcuts:
             self._shortcuts_window()
@@ -548,19 +562,6 @@ class StudioUI:
             imgui.text_unformatted(text)
         imgui.pop_style_color()
 
-    def _help_marker(self, text: str) -> None:
-        from imgui_bundle import imgui
-        if not text:
-            return
-        imgui.same_line()
-        self._colored(TEXT_FAINT, ICON.CIRCLE_QUESTION or "(?)", wrap=False)
-        if imgui.is_item_hovered():
-            imgui.begin_tooltip()
-            imgui.push_text_wrap_pos(imgui.get_font_size() * 26.0)
-            imgui.text_unformatted(text)
-            imgui.pop_text_wrap_pos()
-            imgui.end_tooltip()
-
     def _kv_table(self, table_id: str, rows: Sequence[tuple[str, str]],
                   label_w: float = 112.0) -> None:
         from imgui_bundle import imgui
@@ -617,10 +618,13 @@ class StudioUI:
                              imgui.ImVec2(10 * self.scale, 7 * self.scale))
         if imgui.begin_main_menu_bar():
             imgui.push_font(self.font_bold, self.font_size)
-            self._colored(ACCENT, f"{ICON.CUBES}  PERF-GS", wrap=False)
+            self._colored(ACCENT, f"{ICON.CUBES}  {self.extension.short_title if self.extension else 'PERF-GS'}",
+                          wrap=False)
             imgui.pop_font()
             imgui.dummy(imgui.ImVec2(6 * self.scale, 0))
             if imgui.begin_menu("File"):
+                if self.extension is not None:
+                    self.extension.file_menu(self)
                 if self._hub and self.scene_tools is not None:
                     self.scene_tools.file_menu(view)
                 if self._hub and a.browse is not None and imgui.menu_item_simple(
@@ -639,6 +643,8 @@ class StudioUI:
                 if imgui.menu_item_simple(_label(ICON.POWER_OFF, "Quit"), "Alt+F4"):
                     c.quit()
                 imgui.end_menu()
+            if self.workflow is not None and (self.extension is None or not self.extension.active):
+                self.workflow.menu(view)
             if imgui.begin_menu("View"):
                 s = self.settings
                 if imgui.menu_item_simple("Inspector panel", "F1", self.sidebar_visible):
@@ -694,12 +700,17 @@ class StudioUI:
                     except OSError as error:
                         print(f"[diagnostics] could not open the logs folder: {error}")
                 imgui.separator()
-                if imgui.menu_item_simple(_label(ICON.CIRCLE_INFO, "About PERF-GS")):
+                if imgui.menu_item_simple(_label(ICON.CIRCLE_INFO, "About")):
                     self._show_about = True
                 imgui.end_menu()
 
+            if self.extension is not None:
+                self.extension.tabs(self)
             badge = view.status_badge
             color = BADGE_COLORS.get(badge, TEXT_DIM)
+            if self.extension is not None and self.extension.page != "classic":
+                badge = self.extension.status()[0] or "IDLE"
+                color = AMBER if badge != "IDLE" else TEXT_FAINT
             fps = f"{info.fps:5.0f} FPS" if info.fps > 0 else ""
             imgui.push_font(self.font_bold, self.font_size * 0.8)
             badge_w = imgui.calc_text_size(badge).x + 14 * self.scale
@@ -748,6 +759,8 @@ class StudioUI:
             imgui.set_cursor_pos_x(imgui.get_cursor_pos_x() + 14 * self.scale)
             imgui.set_cursor_pos_y(imgui.get_cursor_pos_y() + 3 * self.scale)
             label = view.state_label
+            if self.extension is not None and self.extension.page != "classic":
+                label = self.extension.status()[1] or "Nothing is running"
             if view.activity.active:
                 label = f"{label}  -  {view.activity.caption()}"
             imgui.text_unformatted(label)
@@ -765,7 +778,8 @@ class StudioUI:
             if coords:
                 parts.append(f"{ICON.LOCATION_DOT} {coords}")
             if info.splats:
-                parts.append(f"{ICON.CUBES} {format_count(info.splats)} splats")
+                of = f"{format_count(info.drawn)} of " if 0 < info.drawn < info.splats else ""
+                parts.append(f"{ICON.CUBES} {of}{format_count(info.splats)} splats")
             if info.render_size[0]:
                 pct = int(round(info.resolution_scale * 100))
                 parts.append(f"{info.render_size[0]}x{info.render_size[1]}"
@@ -798,16 +812,25 @@ class StudioUI:
         imgui.push_style_var(imgui.StyleVar_.window_border_size.value, 1.0)
         if imgui.begin("Inspector##sidebar", None, flags)[0]:
             self._sidebar_w = float(imgui.get_window_width())
-            self._status_card(view)
-            if self._hub:
-                self._dataset_section(view)
-            self._training_section(view)
-            if self._hub:
-                self._result_section(view)
+            mine = self.extension is not None and self.extension.active
+            if mine:
+                self.extension.panel(self, view)
+            else:
+                self._status_card(view)
+            if mine:
+                pass
+            elif self.workflow is not None:
+                imgui.spacing()
+                self.workflow.build(view)
+                imgui.spacing()
+                imgui.separator_text("Settings and tools")
                 self._settings_section(view)
+            else:
+                self._training_section(view)
             if self.scene_tools is not None:
                 self.scene_tools.sections(view, info)
-            self._loss_section(view)
+            if not mine:
+                self._loss_section(view)
             self._viewport_section(view, info)
             self._log_section(view)
             imgui.dummy(imgui.ImVec2(0, 12 * self.scale))
@@ -821,7 +844,12 @@ class StudioUI:
         badge = view.status_badge
         color = BADGE_COLORS.get(badge, TEXT_DIM)
         title = (view.dataset.name if view.has_dataset and view.dataset.name else "No dataset")
+        survey = self.scene_tools.ws.survey if self.scene_tools is not None else None
+        if survey is not None:
+            title = os.path.basename(survey.out)
         subtitle = view.state_label
+        if survey is not None and survey.running and survey.step == "alignment":
+            badge, color, subtitle = "ALIGNING", AMBER, "aligning the photos"
 
         imgui.push_style_color(imgui.Col_.child_bg.value, _u32(*_hex(0x1A1C21)))
         imgui.push_style_var(imgui.StyleVar_.window_padding.value,
@@ -842,7 +870,7 @@ class StudioUI:
             imgui.pop_font()
             if subtitle and subtitle.lower() != title.lower():
                 self._dim(subtitle)
-            hint = view.next_step()
+            hint = view.next_step() if self.workflow is None else ""
             if hint and hint != subtitle:
                 imgui.spacing()
                 self._colored(TEXT, f"{ICON.ARROW_RIGHT}  {hint}")
@@ -870,87 +898,6 @@ class StudioUI:
     def _notice_icon(kind: str) -> str:
         return {OK: ICON.CIRCLE_CHECK, INFO: ICON.CIRCLE_INFO, WARN: ICON.TRIANGLE_EXCLAMATION,
                 ERROR: ICON.CIRCLE_XMARK}.get(kind, ICON.CIRCLE_INFO)
-
-
-    def _dataset_section(self, view: View) -> None:
-        from imgui_bundle import imgui
-
-        a = self._actions
-        state = view.dataset_state
-        summary = view.dataset.kind_label if view.has_dataset and view.dataset.kind != KIND_NONE else ""
-        if not self._section("Dataset", ICON.DATABASE, summary=summary):
-            return
-        if state == DatasetState.EMPTY:
-            if a.browse is not None and self._primary_button(
-                    _label(ICON.FOLDER_OPEN, "Open dataset folder..."), enabled=view.can_drop):
-                a.browse()
-            self._dim("Or drop a COLMAP scene or a folder of photos onto the window.")
-            return
-
-        if state in (DatasetState.INSPECTING, DatasetState.LOADING, DatasetState.RECONSTRUCTING):
-            self._kv_table("ds_busy", [("Folder", view.dataset.name or "..."),
-                                       ("Detected", view.dataset.kind_label
-                                        if view.dataset.kind != KIND_NONE else "")])
-            return
-
-        if state == DatasetState.ERROR:
-            self._colored(RED, f"{ICON.CIRCLE_XMARK}  Could not load dataset")
-            if view.dataset_error:
-                self._dim(view.dataset_error)
-            if view.dataset.path:
-                self._dim(view.dataset.path)
-            if a.browse is not None and self._primary_button(
-                    _label(ICON.FOLDER_OPEN, "Try another folder..."), enabled=view.can_drop):
-                a.browse()
-            return
-
-        ds = view.dataset
-        width = imgui.get_content_region_avail().x - 120 * self.scale
-        rows = [("Type", ds.kind_label), ("Contents", ds.summary()),
-                ("Location", _elide_start(ds.path, width))]
-        if ds.scene_dir and ds.kind == KIND_IMAGES:
-            rows.append(("COLMAP scene", _elide_start(ds.scene_dir, width)))
-        self._kv_table("ds_info", rows)
-        if imgui.is_item_hovered() and ds.path:
-            imgui.set_tooltip(ds.path)
-
-        needs_recon = ds.kind == KIND_IMAGES and not ds.scene_dir
-        if needs_recon:
-            imgui.spacing()
-            imgui.separator_text("Reconstruction")
-            tools = {ToolsState.READY: (GREEN, "installed"), ToolsState.INSTALLING: (BLUE, "installing"),
-                     ToolsState.MISSING: (AMBER, "not installed")}.get(view.tools_state, (TEXT_DIM, ""))
-            self._dim("COLMAP tools", wrap=False)
-            imgui.same_line()
-            self._colored(tools[0], tools[1], wrap=False)
-            imgui.begin_disabled(view.busy)
-            imgui.set_next_item_width(-1)
-            idx = MATCHERS.index(view.matcher) if view.matcher in MATCHERS else 0
-            changed, idx = imgui.combo("##matcher", idx, list(MATCHERS))
-            if changed:
-                a.select_matcher(idx)
-            if imgui.is_item_hovered():
-                imgui.set_tooltip("Feature matcher: exhaustive for unordered photos, "
-                                  "sequential for video frames, vocab_tree for large sets.")
-            imgui.end_disabled()
-            imgui.begin_disabled(not view.can_install_tools)
-            changed, value = imgui.checkbox("Use CUDA builds##recon_cuda", bool(view.recon_cuda))
-            if changed:
-                a.set_recon_cuda(value)
-            imgui.end_disabled()
-            if view.tools_state != ToolsState.READY:
-                if self._button(_label(ICON.DOWNLOAD, "Install reconstruction tools"),
-                                enabled=view.can_install_tools):
-                    a.install_tools()
-            if self._primary_button(_label(ICON.WAND_MAGIC_SPARKLES, "Reconstruct to COLMAP"),
-                                    enabled=view.can_reconstruct):
-                a.reconstruct()
-        self._confirm_inline(view, "dataset")
-
-        if not view.training_live and a.browse is not None and not view.has_result:
-            imgui.spacing()
-            if self._button(_label(ICON.FOLDER_OPEN, "Open another dataset..."), enabled=view.can_drop):
-                a.browse()
 
 
     def _training_section(self, view: View) -> None:
@@ -1056,18 +1003,16 @@ class StudioUI:
         self._buttons_row(specs)
 
 
-    def _result_section(self, view: View) -> None:
+    def _result_body(self, view: View) -> None:
+        """The finished model: its figures and export."""
         from imgui_bundle import imgui
 
         a = self._actions
-        finished = view.has_result and not view.training_live and not view.next_run_setup
-        if not finished and not view.result_error:
-            return
-        if not self._section("Result", ICON.CIRCLE_CHECK, summary=view.result.quality()):
-            return
+        imgui.spacing()
+        imgui.separator_text("Trained model")
         r = view.result
-        self._kv_table("result", [("Iterations", f"{r.iterations:,}"),
-                                  ("Training time", format_duration(r.wall_s)),
+        self._kv_table("result", [("Iterations", f"{r.iterations:,}" if r.iterations else ""),
+                                  ("Training time", format_duration(r.wall_s) if r.wall_s else ""),
                                   ("Model", f"{format_count(r.splats)} splats"),
                                   ("Exported", f"{r.exported_mb:.1f} MB" if r.exported_path else "")])
         if r.exported_path:
@@ -1086,17 +1031,6 @@ class StudioUI:
         if r.exported_path and a.reveal_export is not None:
             if self._button(_label(ICON.FOLDER_OPEN, "Show in folder")):
                 a.reveal_export()
-        imgui.spacing()
-        label = "Discard and train again" if view.unexported else "Train again"
-        self._buttons_row([
-            (_label(ICON.ARROWS_ROTATE, label), view.can_restart_training, a.restart_training),
-            (_label(ICON.SLIDERS, "Change settings"), view.can_restart_training,
-             a.configure_next_run),
-        ])
-        if a.browse is not None and self._button(_label(ICON.FOLDER_OPEN, "Open another dataset..."),
-                                                 enabled=view.can_drop):
-            a.new_dataset()
-        self._dim("Each run starts again from the original point cloud.")
         if view.result_error:
             self._colored(RED, f"{ICON.CIRCLE_XMARK}  Export failed")
             self._dim(view.result_error)
@@ -1462,8 +1396,13 @@ class StudioUI:
                                    | imgui.WindowFlags_.no_collapse.value)
         if opened:
             imgui.push_font(self.font_bold, self.font_size * 1.4)
-            self._colored(ACCENT, f"{ICON.CUBES}  PERF-GS")
+            title = self.extension.title if self.extension is not None else "PERF-GS"
+            self._colored(ACCENT, f"{ICON.CUBES}  {title}")
             imgui.pop_font()
+            if self.extension is not None:
+                self.extension.about(self)
+                imgui.spacing()
+                imgui.separator_text("PERF-GS")
             imgui.text_unformatted("Fast cross-vendor 3D Gaussian Splatting trainer and viewer.")
             self._dim("Python + Slang on Vulkan / Direct3D 12.", wrap=False)
             self._dim(f"Dear ImGui {imgui.get_version()}", wrap=False)
@@ -1663,8 +1602,12 @@ class StudioUI:
         cx, cy = vp.x + vp.w * 0.5, vp.y + vp.h * 0.5
         busy = view.activity.active
         title = view.activity.label if busy else (
-            "Drop a dataset here" if self._hub else "Waiting for the first snapshot")
-        sub = ("A COLMAP scene or a folder of photos." if self._hub and not busy
+            "Drop drone photo folders here" if self._hub else "Waiting for the first snapshot")
+        if self.extension is not None and not busy:
+            title, sub_text = self.extension.empty_text()
+        else:
+            sub_text = "Or a COLMAP scene or a .perfgs project."
+        sub = (sub_text if self._hub and not busy
                else view.activity.detail if busy else "")
         bw, bh = 420 * sc, 190 * sc
         x0, y0 = cx - bw * 0.5, cy - bh * 0.5
@@ -1731,4 +1674,3 @@ __all__ = [
     "available",
     "background_colors",
 ]
-

@@ -20,6 +20,7 @@ from typing import Any
 import numpy as np
 import slangpy as spy
 
+from trainer.backend.densify.morton import morton_bounds
 from trainer.backend.densify.structure_tensor import StructureTensor
 from trainer.backend.memory.budget import GIB, allocated_bytes, available_bytes, fit_capacity
 from trainer.backend.platform import query_video_memory
@@ -85,7 +86,7 @@ class RunPaths:
 
     @classmethod
     def create(cls, run_name: str) -> "RunPaths":
-        root = Path("outputs/train") / run_name
+        root = Path(os.environ.get("AERTAK_RUN_DIR") or "outputs/train") / run_name
         cameras = root / "cams"
         cameras.mkdir(parents=True, exist_ok=True)
         return cls(root=root, cameras=cameras)
@@ -146,6 +147,8 @@ class TrainingApplication:
         self.appearance_schedule: AppearanceSchedule | None = None
         self.refine_seed: dict | None = None
         self.refine_cameras: tuple[int, ...] | None = None
+        # contains(points) -> mask, pixels(camera) -> mask | None: train on that part only.
+        self.region: Any = None
 
     @classmethod
     def from_cli(cls) -> "TrainingApplication":
@@ -181,16 +184,19 @@ class TrainingApplication:
         self.scene_context = scene = load_scene_context(self.args, prepared)
         if self.refine_seed is not None:
             self.scene_context = scene = self._apply_refine(scene)
+        elif self.region is not None:
+            self.scene_context = scene = self._apply_region(scene)
         from trainer.frontend.settings import SceneScale, apply_scene_scale, scale_summary
         scale = SceneScale(images=scene.camera_count,
                            points=int(scene.colmapScene.initial_points["means"].shape[0]))
-        reloaded = self._preset_resolution(scale)
+        refining = self.refine_seed is not None
+        reloaded = not refining and self._preset_resolution(scale)
         if reloaded:
             self.scene_context = scene = load_scene_context(self.args, None)
-        scaled = apply_scene_scale(self.args, scale)
+        scaled = [] if refining else apply_scene_scale(self.args, scale)
         if scaled:
             print(f"[preset] {scale_summary(scale, preset=self.args.preset)}: " + ", ".join(scaled), flush=True)
-        elif scale.large and getattr(self.args, "scene_size", "standard") != "large":
+        elif not refining and scale.large and getattr(self.args, "scene_size", "standard") != "large":
             print(f"[preset] {scale_summary(scale, enabled=False)} (--scene-size large)", flush=True)
         validate_training_config(self.args, n_cams=scene.camera_count,
                                  n_train=len(scene.train_indices),
@@ -229,6 +235,28 @@ class TrainingApplication:
               f"{scene.width}x{scene.height}", flush=True)
         return dc_replace(scene, colmapScene=colmap, initial_gaussian_count=count,
                           train_indices=train, test_indices=test)
+
+    def _apply_region(self, scene):
+        """Start from the points inside the region only."""
+        points = scene.colmapScene.initial_points
+        keep = self.region.contains(np.asarray(points["means"]))
+        if keep.all() or not keep.any():
+            return scene
+        points = {k: np.asarray(v)[keep] for k, v in points.items()}
+        low, high = morton_bounds(points["means"])
+        print(f"[region] {int(keep.sum()):,} of {len(keep):,} points are inside", flush=True)
+        return replace(scene, colmapScene=replace(scene.colmapScene, initial_points=points),
+                       initial_gaussian_count=int(keep.sum()), morton_min=low, morton_max=high)
+
+    def _pack_target(self, index: int) -> np.ndarray:
+        """A photo as the loss reads it; what cannot show the region is transparent: ignored."""
+        packed = self._pipeline.targets.pack(self._targets.srgb[index])
+        if self.region is not None and self.args.w_alpha <= 0:
+            mask = self.region.pixels(self._sceneContext.colmapScene.images[index].camera)
+            if mask is not None:
+                packed = packed.copy()
+                packed[~mask, 3] = 0
+        return packed
 
     def _preset_resolution(self, scale) -> bool:
         """Quality tiers train large scenes on half-resolution photos (more detail for their splat
@@ -545,7 +573,6 @@ class TrainingApplication:
         Packing runs on a thread pool but uploads stay on this thread: the device queue is
         shared with the viewer under ``gpu_lock`` and is not thread-safe."""
         pipeline = self._pipeline
-        targets = self._targets.srgb
         indices = self._sceneContext.train_indices
         # Streamed fields are derived per step on the GPU, never stored.
         resident_fields = (self._densify_mode == DensificationMode.STRUCTURE_AWARE
@@ -556,8 +583,7 @@ class TrainingApplication:
         print(f"[memory] {len(indices)} training targets"
               f"{'/structure fields' if resident_fields else ''} on {where}: "
               f"{planned_bytes / 1024**3:.2f} GiB")
-        packed_targets = map_ordered(
-            pipeline.targets.pack, [targets[i] for i in indices])
+        packed_targets = map_ordered(self._pack_target, list(indices))
         if self._stream_targets:
             self.target_textures = dict(zip(indices, packed_targets))
         else:

@@ -62,7 +62,7 @@ To the best of our knowledge (as of November 2026), PERF-GS is the fastest open-
 The hub keeps each session as a `.perfgs` project (autosaved under `outputs/projects` until you save it elsewhere) and adds tools for working with the trained model:
 
 - **Measure:** points, distances, polylines, areas, height differences, volumes and sections, picked on the splats, with labels in 3D, notes and CSV or GeoJSON export. Calibrate one known distance to read metres.
-- **Clip box:** hide everything outside a rotatable box, edited with handles in the view and on the map, and optionally crop the exported `.ply` to it.
+- **Region:** hide everything outside a rotatable box, edited with handles in the view and on the map, and optionally crop the exported `.ply` to it.
 - **Photos, saved views, georeference & map:** jump to any training photo, store camera views, and see the cameras on a top-down map, in the survey CRS for geo-referenced COLMAP scenes.
 - **Export & compare:** orthophoto and elevation GeoTIFFs, a tour video through saved views, and a before/after comparison with another model.
 

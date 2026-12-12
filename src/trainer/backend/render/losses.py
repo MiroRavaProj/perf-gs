@@ -51,7 +51,8 @@ class ImageLoss(ComputePass):
                     ssim_m1=r.ssim_m1,
                     ssim_m2=r.ssim_m2,
                     ssim_m3=r.ssim_m3,
-                    frame_dim=dims)
+                    frame_dim=dims,
+                    w_alpha=config.alpha_weight)
             with self._marker_group("ssim_grad"):
                 self._dispatch(self._k.ssim_grad, "ssim_grad",
                     thread_count=threads,

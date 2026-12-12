@@ -43,7 +43,7 @@ class RefineOptions:
     chunks: str = "auto"
 
     def label(self) -> str:
-        where = "clip box" if self.region == "box" else "whole scene"
+        where = "region" if self.region == "box" else "whole scene"
         return f"{self.resolution} resolution, {self.steps:,} steps, {where}"
 
 
@@ -79,7 +79,7 @@ def fit_downsample(wanted: int, current: int, images: int, width: int, height: i
     note = ""
     if ds != wanted:
         note = (f"1/{wanted} resolution photos would not fit in RAM; refining at 1/{ds} "
-                "(limit the region to the clip box to go sharper)")
+                "(limit it to the region to go sharper)")
     return ds, note
 
 

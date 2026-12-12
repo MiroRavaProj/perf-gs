@@ -95,6 +95,32 @@ def test_lod_count_only_with_importance_order(gpu_device) -> None:
     assert viewer._lod_count(moving=False) is None
 
 
+def test_view_cap_limits_splats_in_view_and_zooming_in_lifts_it(gpu_device) -> None:
+    viewer = Viewer(gpu_device, width=32, height=32, max_splats=1600)
+    viewer.show_model(_grid(40))
+    far = simple_camera(32, 32, eye=(0.0, 0.0, -1.0), target=(0.0, 0.0, 4.0))
+    viewer.workspace.view_cap = 400
+    assert 400 <= viewer._view_count(far) <= 440
+    near = simple_camera(32, 32, eye=(0.0, 0.0, 3.0), target=(0.0, 0.0, 4.0))
+    assert viewer._view_count(near) > 2 * viewer._view_count(far)
+    viewer.workspace.view_cap = 0
+    assert viewer._lod_count(False, far) is None
+
+
+def test_floaters_are_hidden_but_kept_in_the_model(gpu_device) -> None:
+    data = _grid(40)
+    data["means"][-3:] += [[0, 0, -100], [0, 0, -200], [0, 0, -400]]
+    viewer = Viewer(gpu_device, width=32, height=32, max_splats=1600)
+    viewer.show_model(data)
+    cam = simple_camera(32, 32, eye=(0.0, 0.0, -1.0), target=(0.0, 0.0, 4.0))
+    assert viewer._lod_count(False, cam) == 1597
+    assert len(viewer.read_model()["means"]) == 1600
+    assert (viewer._read_means()[:, 2] > 0).all()
+    assert viewer.render_image(cam, 32, 32).max() > 0.1
+    viewer.workspace.hide_floaters = False
+    assert viewer._lod_count(False, cam) is None
+
+
 def test_offscreen_render_compare_and_read_back(gpu_device) -> None:
     viewer = Viewer(gpu_device, width=48, height=48, max_splats=16)
     data = _grid(6)

@@ -41,6 +41,14 @@ class _TrainerParser(argparse.ArgumentParser):
                                      or result.eval_lpips)
             if result.eval_every is None and (requested or result.eval_iters):
                 result.eval_every = 0
+        if result.survey or result.survey_out:
+            result.hub = True
+        steps = tuple(x.strip() for x in str(result.survey_steps).split(",") if x.strip())
+        unknown = [x for x in steps if x not in ("align", "train", "ortho")]
+        if unknown or not steps:
+            self.error(f"--survey-steps: unknown step {', '.join(unknown) or '(none)'}; "
+                       "use align, train and/or ortho")
+        result.survey_steps = steps
         if result.scene is None and not result.hub:
             result.scene = "datasets/360_v2/bicycle"
         if result.lens_strength is not None or result.natural_vignetting:
@@ -245,6 +253,33 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hub", action="store_true",
                     help="open the interactive training hub to choose a dataset and preset, "
                          "train and export a PLY. Add --scene PATH to open a dataset directly.")
+    survey = parser.add_argument_group("survey mode (geotagged drone photos to a georeferenced project)")
+    survey.add_argument("--survey", nargs="+", action="extend", default=None, metavar="FOLDER",
+                        help="geotagged drone photos in one or more FOLDERs (subfolders included, "
+                             "repeatable): align them all together, train them (in tiles past 250 photos) into a "
+                             "georeferenced project, then render its orthophoto and DSM")
+    survey.add_argument("--survey-out", type=str, default=None, metavar="DIR",
+                        help="the survey folder (default: <first FOLDER>_survey beside it). Alone, it "
+                             "runs --survey-steps on a survey already aligned there")
+    survey.add_argument("--survey-steps", type=str, default="align,train,ortho", metavar="STEPS",
+                        help="which steps to run, comma-separated: align, train, ortho "
+                             "(default all three; e.g. --survey-steps align, or "
+                             "--survey-out DIR --survey-steps ortho)")
+    survey.add_argument("--survey-image-size", type=int, default=1600,
+                        help="training photo size (longest side, pixels)")
+    survey.add_argument("--survey-video-stride", type=int, default=2,
+                        help="keep every Nth frame of video-frame streams")
+    survey.add_argument("--survey-exclude", action="append", default=[], metavar="FOLDER",
+                        help="leave out subfolders with this name (glob, repeatable)")
+    survey.add_argument("--survey-dense", action="store_true",
+                        help="re-triangulate after mapping (more SfM points, slower)")
+    survey.add_argument("--survey-refine", action=argparse.BooleanOptionalAction, default=True,
+                        help="after mapping, rebuild every point from all matches and bundle-"
+                             "adjust once more (sharper training, a few more minutes)")
+    survey.add_argument("--survey-aligner", choices=("keystone", "colmap"), default="keystone",
+                        help="keystone: fast GPU alignment starting from the photos' GPS and gimbal "
+                             "angles (colmap when they lack them); colmap: COLMAP's own mapper "
+                             "and refinement")
     parser.add_argument("--glomap-bin", type=str, default=None,
                     help="Path to a glomap executable (global SfM mapper). Falls "
                          "back to $GLOMAP_PATH, the copy under .recon-tools/, then "

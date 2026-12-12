@@ -117,7 +117,14 @@ class Workspace:
         self.clip = ClipBox()
         self.gizmo = ClipGizmo(self.clip)
         self.clip_edit = True
+        # The owner of the reconstruction region the clip box stands for, with a reset().
+        self.region = None
         self.refine = RefineOptions()
+        self.survey = None
+        self.survey_aligner = ""
+        self.survey_counts: list[int] = []
+        self.survey_load_s = 0.0
+        self.survey_pending: tuple[list[str], str] = ([], "")
         self.inspect = False
         self.inspect_point: np.ndarray | None = None
         self.inspect_hits: list[PhotoHit] = []
@@ -132,6 +139,8 @@ class Workspace:
         self.compare_label = ""
         self.lod_moving = 0.35
         self.lod_static = 1.0
+        self.view_cap = 10_000_000
+        self.hide_floaters = True
         self.map = MapState()
         self.fly: FlyTo | None = None
         self.tour: int = -1
@@ -464,6 +473,8 @@ class Workspace:
         self.measures.clear()
         self.measures.reset_calibration()
         self.views.clear()
+        self.region = None
+        self.clip_edit = True
         self.clip = ClipBox()
         self.gizmo = ClipGizmo(self.clip)
         self.georef = Georef()

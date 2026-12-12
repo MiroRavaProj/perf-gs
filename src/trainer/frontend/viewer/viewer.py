@@ -20,6 +20,7 @@ import queue
 import threading
 import time
 from collections.abc import Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -244,9 +245,13 @@ MAX_FRAME_FAILURES = 5
 LOD_MIN_SPLATS = 2_000_000
 
 
-def lod_order(data: dict) -> dict:
+LOD_SAMPLE = 100_000
+
+
+def lod_order(data: dict, shown: np.ndarray | None = None) -> dict:
     """``data`` with its splats sorted most visible first (opacity x projected footprint), so
-    any prefix of the buffer is a sensible coarse model (the viewer's level of detail)."""
+    any prefix of the buffer is a sensible coarse model (the viewer's level of detail). Splats
+    not in ``shown`` go last, so the first ``shown.sum()`` draw the model without them."""
     means = np.asarray(data["means"])
     n = len(means)
     if n < 2:
@@ -254,6 +259,8 @@ def lod_order(data: dict) -> dict:
     op = np.asarray(data["opacities"], dtype=np.float64).reshape(-1)
     ls = np.sort(np.asarray(data["log_scales"], dtype=np.float64).reshape(n, 3), axis=1)
     importance = op * np.exp(ls[:, 1] + ls[:, 2])
+    if shown is not None:
+        importance = np.where(shown, importance, -1.0)
     order = np.argsort(-importance, kind="stable")
     out = dict(data)
     for key, value in data.items():
@@ -345,6 +352,9 @@ class Viewer:
         self._compare_data: dict | None = None
         self.compare_label = ""
         self._lod_ready = False
+        self._floaters = 0
+        self._lod_sample = (np.zeros((0, 3), np.float32), 1)
+        self._drawn_splats = 0
 
     def _build_view_pipeline(self, max_splats: int, sh_degree: int,
                              mip_enabled: bool, mip_kernel_size: float,
@@ -617,7 +627,32 @@ class Viewer:
         self.invalidate_scene()
 
 
-    def _lod_count(self, moving: bool) -> int | None:
+    def _shown_count(self) -> int:
+        """Splats to draw at full detail: all of them, less the floaters when they are hidden."""
+        n = int(getattr(self, "_splat_count", 0) or 0)
+        if self._lod_ready and self.workspace.hide_floaters:
+            return max(1, min(n, n - self._floaters)) if n else 0
+        return n
+
+    def _rank_by_importance(self, means: np.ndarray, floaters: int = 0) -> None:
+        self._floaters = int(floaters)
+        stride = max(1, -(-len(means) // LOD_SAMPLE))
+        self._lod_sample = (np.asarray(means[::stride], dtype=np.float32), stride)
+
+    def _view_count(self, camera) -> int:
+        """How long a prefix of the splats puts ``workspace.view_cap`` of them in view."""
+        n, cap = self._shown_count(), self.workspace.view_cap
+        if camera is None or cap <= 0 or n <= cap:
+            return n
+        means, stride = self._lod_sample
+        m = np.asarray(camera.proj_matrix) @ np.asarray(camera.view_matrix)
+        clip = means @ m[:, :3].T + m[:, 3]
+        limit = 1.1 * clip[:, 3]
+        seen = (clip[:, 3] > 0) & (abs(clip[:, 0]) <= limit) & (abs(clip[:, 1]) <= limit)
+        rank = int(np.searchsorted(np.cumsum(seen) * stride, cap, side="right")) * stride
+        return max(cap, min(n, rank))
+
+    def _lod_count(self, moving: bool, camera=None) -> int | None:
         """The splat count to draw this frame, or None for all of them."""
         n = int(getattr(self, "_splat_count", 0) or 0)
         if not self._lod_ready or n <= 0:
@@ -626,9 +661,10 @@ class Viewer:
         frac = ws.lod_static * self._pair_fraction
         if moving and n > LOD_MIN_SPLATS:
             frac *= self._moving_fraction()
-        if frac >= 0.999:
-            return None
-        return max(1, min(n, int(n * frac)))
+        count = self._view_count(camera)
+        if frac < 0.999:
+            count = max(1, int(count * frac))
+        return count if count < n else None
 
     def _moving_fraction(self) -> float:
         """Share of the splats drawn while the camera moves: all of them unless frames get
@@ -660,8 +696,7 @@ class Viewer:
 
     def optimize_lod(self) -> bool:
         """Reorder the displayed model for level of detail (after training finished)."""
-        if (self._lod_ready or not self._has_data
-                or int(getattr(self, "_splat_count", 0) or 0) <= LOD_MIN_SPLATS):
+        if self._lod_ready or not self._has_data:
             return False
         data = self.read_model()
         if data is None:
@@ -732,8 +767,16 @@ class Viewer:
             with self.runtime.queue_scope():
                 self._pipeline.rasterizer.set_frame_size(int(width), int(height))
                 self._pipeline.rasterizer.clip_box = ws.clip.raster(ws.vertical())
-                self._pipeline.rasterize(camera)
-                self.runtime.wait_for_idle()
+                counter = self._pipeline.buffers.primitive.active_count.storage
+                shown = self._shown_count()
+                if shown < self._splat_count:
+                    counter.copy_from_numpy(np.array([shown], dtype=np.uint32))
+                try:
+                    self._pipeline.rasterize(camera)
+                    self.runtime.wait_for_idle()
+                finally:
+                    if shown < self._splat_count:
+                        counter.copy_from_numpy(np.array([self._splat_count], dtype=np.uint32))
                 img = self._pipeline.read_output_image()[:height, :width, :4 if alpha else 3].copy()
         self.invalidate_scene()
         return np.clip(img, 0.0, 1.0)
@@ -760,6 +803,7 @@ class Viewer:
             self._pipeline.set_extinction_hardness(1.0)
             self._has_data = count > 0
             self._splat_count = count
+            self._rank_by_importance(means)
             self._lod_ready = True
             self._pair_fraction = 1.0
         rig = getattr(self, "_rig", None)
@@ -777,7 +821,8 @@ class Viewer:
 
         Rebuilds the render pipeline when the model's SH degree differs from the current one.
         The splats are stored most-important first (level of detail, :meth:`_lod_count`)."""
-        data = lod_order(data)
+        shown = self._floater_free(data)
+        data = lod_order(data, shown)
         means = np.asarray(data["means"], dtype=np.float32)
         count = int(len(means))
         rest = data.get("features_rest")
@@ -810,6 +855,7 @@ class Viewer:
             self._pipeline.set_extinction_hardness(1.0)
             self._has_data = count > 0
             self._splat_count = count
+            self._rank_by_importance(means, 0 if shown is None else int(count - shown.sum()))
             self._lod_ready = True
             self._pair_fraction = 1.0
         try:
@@ -818,15 +864,28 @@ class Viewer:
             print(f"[Viewer] could not estimate scene bounds: {error}")
         _model_changed(self)
         self.invalidate_scene()
-        print(f"[Viewer] showing a saved model: {count:,} splats, SH degree {degree}")
+        print(f"[Viewer] showing a saved model: {count:,} splats, SH degree {degree}"
+              + (f", {self._floaters:,} invisible or floating" if self._floaters else ""))
         return count
+
+    def _floater_free(self, data: dict) -> np.ndarray | None:
+        from trainer.frontend.viewer.floaters import visible_mask
+        views = [np.asarray(c.view_matrix, dtype=np.float64)
+                 for s in self._rig.sets for _, c in s.cameras]
+        eyes = np.array([-v[:3, :3].T @ v[:3, 3] for v in views]) if views else None
+        forwards = np.array([v[2, :3] for v in views]) if views else None
+        try:
+            return visible_mask(data, eyes, forwards)
+        except Exception as error:  # noqa: BLE001 - the model still shows, floaters included
+            print(f"[Viewer] could not look for floaters: {error}")
+            return None
 
     def _read_means(self) -> np.ndarray | None:
         """Centres of the visible splats on screen (for measuring), downloaded from the GPU."""
         if not self._has_data:
             return None
         with self._render_lock, self.runtime.queue_scope():
-            g = self._pipeline.primitives.read()
+            g = self._pipeline.primitives.read()[:self._shown_count()]
         if len(g) == 0:
             return None
         op = np.asarray(g["opacity"], dtype=np.float32)
@@ -1174,7 +1233,7 @@ class Viewer:
             settings=self.view_settings, scale=display_scale(),
             workspace=self.workspace,
             request=self.state.request if self._hub else None,
-            recent=_recent_projects)
+            recent=_recent_projects, extension=getattr(self, "extension", None))
 
 
     def _camera_state(self, viewport: Rect) -> tuple:
@@ -1217,7 +1276,8 @@ class Viewer:
 
 
     def _run_inner(self):
-        window = spy.Window(width=self.width, height=self.height, title="PERF-GS")
+        window = spy.Window(width=self.width, height=self.height,
+                            title=getattr(getattr(self, "extension", None), "title", "PERF-GS"))
 
         surface = self.device.create_surface(window)
         present_format = _linear_present_format(surface)
@@ -1396,7 +1456,10 @@ class Viewer:
                 self._rig.nav.add(mouse["mode"], dx, dy)
 
         def on_drop(paths) -> None:
-            if paths:
+            folders = [str(p) for p in paths or [] if Path(p).is_dir()]
+            if len(folders) > 1:
+                self.state.request("survey_add_paths:" + "|".join(folders))
+            elif paths:
                 self.state.drop(str(paths[0]))
 
         def _reconfigure(w, h):
@@ -1409,6 +1472,10 @@ class Viewer:
             surf_w, surf_h = w, h
             self.invalidate_scene()
 
+        window_image = WindowImage(
+            surface.acquire_next_image,
+            lambda: _reset_surface(surface, surf_w, surf_h, present_format),
+            lambda error: self._report_error("cannot draw in the window; still trying", error))
         timing = {"last": time.perf_counter(), "fps": 0.0, "ms": 0.0}
         try:
             gpu_clock = {"pool": self.device.create_query_pool(spy.QueryType.timestamp, 2)}
@@ -1427,6 +1494,7 @@ class Viewer:
                 if ui is not None:
                     frame.has_data = self._has_data
                     frame.splats = int(getattr(self, "_splat_count", 0) or view.stats.gaussians or 0)
+                    frame.drawn = self._drawn_splats if self._has_data else 0
                     frame.fps, frame.frame_ms = timing["fps"], timing["ms"]
                     frame.render_size = self._scene_size if self._has_data else (0, 0)
                     frame.resolution_scale = self._scene_scale
@@ -1441,7 +1509,7 @@ class Viewer:
                     panel.refresh()
                     viewport = Rect(0.0, 0.0, float(w), float(h))
 
-                surface_tex = surface.acquire_next_image()
+                surface_tex = window_image.acquire()
                 if surface_tex is None:      # can happen transiently on resize
                     if ui is not None:
                         from imgui_bundle import imgui
@@ -1469,7 +1537,8 @@ class Viewer:
                     ws = self.workspace
                     clip_box = ws.clip.raster(ws.vertical())
                     self._pipeline.rasterizer.clip_box = clip_box
-                    lod = self._lod_count(moving)
+                    lod = self._lod_count(moving, camera)
+                    self._drawn_splats = self._splat_count if lod is None else lod
                     counter = self._pipeline.buffers.primitive.active_count.storage
                     if lod is not None:
                         enc.upload_buffer_data(counter, 0, np.array([lod], dtype=np.uint32))
@@ -1490,7 +1559,7 @@ class Viewer:
                         enc.write_timestamp(pool, 1)
                     self._scene_dirty.clear()
                     self._last_scene_s = now
-                    self._scene_reduced = moving and (lod != self._lod_count(False)
+                    self._scene_reduced = moving and (lod != self._lod_count(False, camera)
                                                       or scale < self._full_scale() - 1e-3)
                     self._scene_size, self._scene_scale = (rw, rh), scale
                     self._camera_signature = self._camera_state(viewport)
@@ -1554,6 +1623,12 @@ class Viewer:
         last_time = time.perf_counter()
         failures = 0
 
+        def _reset_surface(surface, w, h, fmt) -> None:
+            with self.runtime.queue_scope():
+                self.runtime.wait_for_idle()
+                surface.configure(width=w, height=h, format=fmt)
+            self.invalidate_scene()
+
         def _recover_frame(surface, w, h, fmt, ui) -> None:
             if ui is not None:
                 try:
@@ -1562,12 +1637,10 @@ class Viewer:
                 except Exception:            # noqa: BLE001 - it was already closed
                     pass
             try:
-                with self.runtime.queue_scope():
-                    self.runtime.wait_for_idle()
-                    surface.configure(width=w, height=h, format=fmt)
+                _reset_surface(surface, w, h, fmt)
             except Exception as error:      # noqa: BLE001
                 print(f"[Viewer] surface reset after a failed frame failed: {error}")
-            self.invalidate_scene()
+                self.invalidate_scene()
 
         try:
             while not window.should_close() and not self._stop_event.is_set():
@@ -1659,6 +1732,42 @@ class Viewer:
         elif (command == "save_project" and self._hub and not snap.training_live
               and (snap.has_dataset or snap.has_result)):
             self.state.request("save_project")
+
+
+class WindowImage:
+    """The window's next image to draw into. Windows can take it away for a moment (a resize, a
+    display change, a locked screen): the surface is then set up again and the frame skipped,
+    and only a loss that lasts is reported."""
+
+    PATIENCE_S = 5.0
+    RETRY_S = 0.25
+
+    def __init__(self, acquire, reset, report, clock=time.monotonic) -> None:
+        self._acquire, self._reset, self._report, self._clock = acquire, reset, report, clock
+        self._lost_at: float | None = None
+        self._retry_at = 0.0
+        self._reported = False
+
+    def acquire(self):
+        """The image, or None to skip this frame."""
+        now = self._clock()
+        if self._lost_at is not None and now < self._retry_at:
+            return None
+        try:
+            if self._lost_at is not None:
+                self._reset()
+            image = self._acquire()
+        except RuntimeError as error:
+            if self._lost_at is None:
+                self._lost_at = now
+                return None
+            self._retry_at = now + self.RETRY_S
+            if now - self._lost_at > self.PATIENCE_S and not self._reported:
+                self._reported = True
+                self._report(error)
+            return None
+        self._lost_at, self._reported = None, False
+        return image
 
 
 __all__ = [

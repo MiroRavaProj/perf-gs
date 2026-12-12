@@ -151,8 +151,11 @@ def _pipeline_model(pipe) -> dict:
 
 
 class TrainingHub:
+    extension_type = None
+
     def __init__(self, app: TrainingApplication) -> None:
         self.app = app
+        self.extension = None
         self._pending_drop: str | None = None
         self._scene_cache: tuple[tuple, ColmapDataset] | None = None
         # NVIDIA's STBN masks carry their own license, so they download only after the user accepts it.
@@ -163,6 +166,9 @@ class TrainingHub:
         self._refine_next: _RefineRun | None = None
         from trainer.frontend.products_hub import ProductsController
         self.products = ProductsController(self)
+        from trainer.frontend.survey_hub import SurveyController
+        self.survey = SurveyController(self)
+        self._setup = None
 
     def _colmap_key(self, scene_dir, dataset):
         args = self.app.args
@@ -221,6 +227,8 @@ class TrainingHub:
         )
         if self.app.error_log is not None:
             self.app.error_log.attach(self.app.viewer.state)
+        if self.extension_type is not None:
+            self.extension = self.app._viewer._viewer.extension = self.extension_type(self)
 
         state = self.app._viewer.state
         state.set_recon_cuda(self.app.args.recon_cuda)
@@ -237,9 +245,14 @@ class TrainingHub:
                 self.projects.autosave.stop()
 
         def serve_scenes() -> None:
-            if self.app.args.scene:
+            self._setup = setup
+            if self.app.args.survey or self.app.args.survey_out:
+                self._run_survey(self.app.args.survey,
+                                 Path(self.app.args.survey_out) if self.app.args.survey_out else None,
+                                 self.app.args.survey_steps)
+            elif self.app.args.scene:
                 self._hub_dropped(str(self.app.args.scene))
-            else:
+            elif self.extension is None:
                 state.notify("Open or drop a dataset folder", OK)
             print("[hub] viewer ready.")
 
@@ -262,10 +275,12 @@ class TrainingHub:
         state = self.app._viewer.state
         while self.app._viewer.is_alive():
             dropped = state.take_dropped()
-            if dropped:
+            if dropped and not (self.extension and self.extension.dropped([dropped])):
                 self._hub_dropped(dropped)
 
             command = state.take_command()
+            if self.extension is not None:
+                command = self.extension.serve(command)
             if command in ("confirm", "confirm_alt"):
                 command = state.take_confirm(accept=True,
                                              alt=command == "confirm_alt")
@@ -338,24 +353,108 @@ class TrainingHub:
                 else:
                     if folder:
                         self._hub_dropped(str(folder))
+            elif command == "survey":
+                self._survey_pick()
+            elif command and command.startswith("survey_add_paths:"):
+                self.survey.add_pending([Path(p) for p in command.split(":", 1)[1].split("|") if p])
+            elif command and command.startswith("survey_remove:"):
+                self.survey.remove_pending(int(command.split(":", 1)[1]))
+            elif command == "survey_cancel":
+                self.survey.clear_pending()
+            elif command == "survey_align" and self.survey.pending:
+                out = self.survey.out_for(self.survey.pending)
+                folders = self.survey.take_pending()
+                self._align_folders(folders, out)
+            elif command == "survey_align_dataset" and state.snapshot().dataset.path:
+                folders = [Path(state.snapshot().dataset.path)]
+                self._align_folders(folders, self.survey.out_for(folders))
+            elif command == "survey_again":
+                self.survey.align_again()
+            elif command == "survey_reveal" and self.survey.out is not None:
+                ortho = self.survey.out / "ortho"
+                try:
+                    _reveal_folder(ortho if ortho.is_dir() else self.survey.out)
+                except (AttributeError, OSError):
+                    state.notify("Could not open the folder", ERROR)
+            elif command in ("survey_train", "survey_ortho") and self.survey.out is not None:
+                if command == "survey_ortho" or self._hub_ensure_stbn(self._setup):
+                    self._run_survey(None, self.survey.out, (command.split("_")[1],))
             elif command == "load_dropped":
                 self._hub_load_pending_drop()
+            elif command == "refine_details" and self.survey.trained_here():
+                if self._hub_ensure_stbn(self._setup):
+                    self._run_survey(None, self.survey.out, ("refine",))
             elif command == "refine_details":
                 scene = self._hub_request_refine()
                 if scene is not None:
                     return scene
             elif command in ("train", "restart"):
                 scene = self._hub_request_training(restart=command == "restart")
-                if scene is not None:
+                if scene is not None and not self._retrain_survey(scene):
                     return scene
             time.sleep(0.05)
         return None
+
+    def _retrain_survey(self, scene_dir: str) -> bool:
+        """Whether ``scene_dir`` was a survey's scene, trained again through its tiles."""
+        try:
+            return self.survey.train_scene(scene_dir, self._setup)
+        except Exception as error:                     # noqa: BLE001
+            self._hub_run_failed("the survey", error)
+            return True
+
+    def _survey_pick(self) -> None:
+        """Add photo folders to the survey's list: several at once where the platform's picker
+        allows it (Ctrl/Shift-click), else one."""
+        from slangpy import platform
+
+        from trainer.frontend.folder_dialog import choose_folders
+        state = self.app._viewer.state
+        call_ui = self.app._viewer.call_on_main_thread
+        try:
+            folders = call_ui(choose_folders)
+            if folders is None:
+                folder = call_ui(lambda: _choose_folder_dialog(platform))
+                folders = [Path(folder)] if folder else []
+        except (AttributeError, OSError, RuntimeError) as error:
+            state.notify("Folder picker unavailable: drop the photo folders onto the window", WARN)
+            state.log(f"[survey] folder picker failed: {error}")
+            return
+        self.survey.add_pending(folders)
+
+    def _align_folders(self, folders: list[Path], out: Path) -> None:
+        self._run_survey(folders, out, ("align",))
+        status = self.survey.status
+        if status is not None and status.failed:
+            self.survey.add_pending(folders)
+
+    def _run_survey(self, folders: list[Path] | None, out: Path | None, steps) -> None:
+        from trainer.frontend.survey_hub import default_out
+        folders = [Path(f) for f in folders or []]
+        if out is None and folders:
+            out = default_out(folders)
+        if not folders and "align" in steps:
+            self.app._viewer.state.notify("Aligning needs the photo folders (--survey)", WARN)
+            return
+        try:
+            self.survey.run(folders, out, self._setup, steps)
+        except Exception as error:                     # noqa: BLE001
+            self._hub_run_failed("the survey", error)
 
     def _hub_dropped(self, path: str) -> None:
         """Load a dropped folder, asking first if it would replace an existing result."""
         state = self.app._viewer.state
         if Path(path).suffix.lower() in (".perfgs", ".ply") and Path(path).is_file():
             self.projects.ask_open(Path(path))
+            return
+        from trainer.frontend.survey_hub import project_path, survey_folder
+        out = survey_folder(path)
+        if out is not None and Path(path) == out:
+            if project_path(out).is_file():
+                self.projects.ask_open(project_path(out))
+            elif self.survey.attach(out):
+                self._hub_load_dataset(self.survey.engine.result["scene"])
+                self.survey.attach(out)
             return
         if state.snapshot().has_result:
             self._pending_drop = path
@@ -383,6 +482,7 @@ class TrainingHub:
         from trainer.frontend.reconstruction import classify_dataset
 
         self._scene_cache = None
+        self.survey.left_for(path)
         state = self.app._viewer.state
         state.dataset_inspecting(path)
         state.log(f"dropped {path}")
@@ -571,12 +671,12 @@ class TrainingHub:
         selection = None
         if opts.region == "box":
             if ws is None or not ws.clip.enabled:
-                state.notify("Turn on the clip box around the area to refine", WARN)
+                state.notify("Turn on the region around the area to refine", WARN)
                 return None
             pts = box_samples(ws.clip.center, ws.clip.axes(up), ws.clip.half)
             selection = cameras_seeing_box(cameras, range(len(cameras)), pts)
             if not selection:
-                state.notify("No photo sees the clip box", WARN)
+                state.notify("No photo sees the region", WARN)
                 return None
         state.begin_activity("Reading the trained model")
         try:
@@ -639,7 +739,7 @@ class TrainingHub:
         if getattr(self.app.args, "image_residency", "stream") == "gpu":
             from trainer.backend.memory.budget import available_bytes
             factor = base["current"] / ds
-            target_bytes = n_images * base["width"] * base["height"] * factor * factor * 4
+            target_bytes = n_images * base["width"] * base["height"] * factor * factor * 12
             avail = available_bytes(getattr(self.app.args, "vram_budget_gib", 0.0),
                                     self.app.device.info.adapter_name)
             if avail is not None and target_bytes > 0.4 * avail:
@@ -905,6 +1005,7 @@ class TrainingHub:
             self.app.viewer.resume_rendering()
         self.app.viewer.clear_view()
         self.projects.cleared()
+        self.survey.detach()
         state.clear_session()
         if notify:
             state.notify("Session cleared", OK)

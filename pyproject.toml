@@ -35,6 +35,10 @@ dependencies = [
     "plyfile",
     "scipy",
     "imgui-bundle>=1.93",
+    # The studio's web pages and its API.
+    "fastapi",
+    "uvicorn",
+    "python-multipart",
 ]
 
 [project.optional-dependencies]
@@ -44,6 +48,9 @@ dev = [
     # bdist_wheel moved into setuptools in 70.1 (needed by test_packaging.py).
     "setuptools>=70.1",
 ]
+
+[project.scripts]
+aertak = "aertak.cli:main"
 
 [project.urls]
 Homepage = "https://electronicarts.github.io/perf-gs/"

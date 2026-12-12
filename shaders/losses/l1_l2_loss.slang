@@ -35,6 +35,11 @@ void computeLossGrad(
 
     float4 rendered = output_image[p];
     float4 target = target_image[p];
+    if (w_alpha <= 0.0 && target.a == 0.0)   // a pixel to ignore
+    {
+        dL_dC[p] = float4(0.0);
+        return;
+    }
 
     float3 C = rendered.rgb;
     float3 T = target.rgb;   // sRGB, compared directly (no linearization)
